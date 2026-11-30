@@ -9,17 +9,29 @@
  * it as optional: it only deblocks while the decoder is three or more
  * pictures ahead, and shows pictures undeblocked whenever it falls behind.
  *
- * A picture larger than the console's 400x240 (a modder's HD movie) is shown
- * undeblocked here, always: MoDeblock answers "nothing filtered" (0), which
- * mwmofilterDeblockerApply turns into the undeblocked picture, the same
- * thing the player does when it is behind. The game's own movies (all
- * 400x240, and every one smaller) go through the game's filter as before,
- * byte for byte.
+ * A picture larger than the console's 400x240 (a modder's HD movie) was shown
+ * undeblocked here, always (1.4.1): MoDeblock answers "nothing filtered"
+ * (0), which mwmofilterDeblockerApply turns into the undeblocked picture,
+ * the same thing the player does when it is behind. The game's own movies
+ * (all 400x240, and every one smaller) go through the game's filter as
+ * before, byte for byte.
+ *
+ * issues #7 (a modder's HD footage looked blockier in Haiku than the same
+ * MOFLEX decoded by MoflexTool, which deblocks): an HD picture is deblocked
+ * again where the PC affords it. The filter's time on HD pictures is kept
+ * (a running average of its wall time, QueryPerformanceCounter); while it
+ * stays under HD_DEBLOCK_MAX_US (1024x576 takes about 15 ms on an
+ * i9-13900KS, of the 33 ms a picture has at 30 a second) HD pictures are
+ * deblocked, and the player's own rule still skips the filter whenever the
+ * decoder falls behind. Over it (a slower PC) they are shown undeblocked
+ * as in 1.4.1, with one picture in HD_DEBLOCK_RETRY deblocked to measure
+ * again. FATES_MOVIE_DEBLOCK_HD=0 keeps 1.4.1's rule (tests).
  *
  * FATES_MOVIE_STATS=1 (tests) also times the decoder and the filter, by the
  * CPU time of the thread running them (zakuro-core moflexhd.rs).
  */
 #include <stdint.h>
+#include <stdlib.h>
 #include "overrides.h"
 
 /* zakuro-core moflexhd.rs */
@@ -45,11 +57,49 @@ static void moflexhd_timed(Context *ctx, const uint32_t *words, uint32_t kind) {
 static void moflexhd_decoded(Context *ctx, const uint32_t *words) { moflexhd_timed(ctx, words, MOFLEXHD_DECODE); }
 static void moflexhd_deblocked(Context *ctx, const uint32_t *words) { moflexhd_timed(ctx, words, MOFLEXHD_DEBLOCK); }
 
+/* issues #7: the HD filter's wall time */
+__declspec(dllimport) int __stdcall QueryPerformanceCounter(int64_t *count);
+__declspec(dllimport) int __stdcall QueryPerformanceFrequency(int64_t *frequency);
+#define HD_DEBLOCK_MAX_US 18000u
+#define HD_DEBLOCK_RETRY 64u
+static uint32_t hd_deblock_us;   /* the running average, microseconds (0: none yet) */
+static uint32_t hd_undeblocked;  /* HD pictures shown undeblocked since the last measured */
+static int hd_deblock_rule = -1; /* 1 deblock HD where affordable, 0 never (FATES_MOVIE_DEBLOCK_HD=0) */
+static int64_t hd_now(void) {
+    int64_t count = 0;
+    QueryPerformanceCounter(&count);
+    return count;
+}
+/* words: cycles at the call low, high, pixels, QPC at the call low, high */
+static void moflexhd_hd_deblocked(Context *ctx, const uint32_t *words) {
+    static int64_t frequency;
+    if (!frequency) QueryPerformanceFrequency(&frequency);
+    int64_t start = (int64_t)(words[3] | (uint64_t)words[4] << 32);
+    uint64_t us = frequency > 0 ? (uint64_t)(hd_now() - start) * 1000000u / (uint64_t)frequency : 0;
+    if (us > 1000000u) us = 1000000u;
+    hd_deblock_us = hd_deblock_us ? (uint32_t)((hd_deblock_us * 3u + us) / 4u) : (uint32_t)us;
+    if (moflexhd_counting) moflexhd_timed(ctx, words, MOFLEXHD_DEBLOCK);
+}
+
 /* MoDeblock(const MoDeblocking&): r0 points at the picture's description,
    width at +0x18 and height at +0x1C (as mwmofilterDeblockerApply fills it) */
 RECOMP_OVERRIDE(0x00169118) {
     uint32_t width = mem_read32(ctx, ctx->r[0] + 0x18), height = mem_read32(ctx, ctx->r[0] + 0x1C);
     if ((uint64_t)width * height > 400u * 240u) {
+        if (hd_deblock_rule < 0) {
+            const char *rule = getenv("FATES_MOVIE_DEBLOCK_HD");
+            hd_deblock_rule = !(rule && rule[0] == '0');
+        }
+        /* issues #7: deblocked while affordable, one in HD_DEBLOCK_RETRY
+           measured again when not */
+        if (hd_deblock_rule && (hd_deblock_us <= HD_DEBLOCK_MAX_US || ++hd_undeblocked >= HD_DEBLOCK_RETRY)) {
+            hd_undeblocked = 0;
+            uint64_t cycles = moflexhd_counting ? moflexhd_cycles() : 0;
+            int64_t now = hd_now();
+            CALL_THEN(RECOMP_ORIGINAL(0x00169118), moflexhd_hd_deblocked, (uint32_t)cycles, (uint32_t)(cycles >> 32), width * height,
+                      (uint32_t)(uint64_t)now, (uint32_t)((uint64_t)now >> 32));
+            return;
+        }
         if (moflexhd_counting) moflexhd_note(MOFLEXHD_UNDEBLOCKED, 0, width * height);
         ctx->r[0] = 0;
         RETURN_TO(ctx->r[14]);

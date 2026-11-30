@@ -450,6 +450,7 @@ pub unsafe extern "C" fn hook(ctx: *mut std::ffi::c_void, op: u32, a: u32, b: u3
             if state.active.is_some() {
                 patch_tables(state, system, false);
                 hair::refresh_units(state, system);
+                corrin_class_back(state, system); // issues #22: before the weapons
                 weapons::ensure(state, system, "a chapter file");
                 if let Some(gud) = user_data(system) {
                     write_marker(state, system, gud);
@@ -493,7 +494,7 @@ pub unsafe extern "C" fn hook(ctx: *mut std::ffi::c_void, op: u32, a: u32, b: u3
         op::TEXT_LINE => text_line(state, system, b),
         op::UNIT_JOB => unit_job(state, system, a, b),
         op::DISPOS_ITEMS => {
-            corrin_items(state, system, a);
+            corrin_items(state, system, a, b);
             weapons::ensure(state, system, "a unit's items");
             0
         }
@@ -1387,7 +1388,15 @@ fn unit_job(state: &mut State, system: &mut System, person: u32, job: u32) -> u3
 
 /// rando3: the items a chapter gives Corrin's existing unit: weapons
 /// Corrin's random class can't use become ones it can.
-fn corrin_items(state: &mut State, system: &mut System, entry: u32) {
+///
+/// issues #22: and any existing unit of the run's (unit: Unit::SetDisposItem's
+/// this, 0 from an older Haiku.exe's hook): a unit that comes back to the
+/// army is given its chapter's items through Unit::Reinstate ->
+/// Unit::SetDispos -> SetDisposItem, never Unit::CreateFromDispos, so its
+/// weapons were the slot's own (Conquest's Chapter 6: Jakob, shown as
+/// Siegbert the Great Master, came back with an Iron Dagger he can't use;
+/// Birthright's: Felicia). They are fitted to the unit's class now.
+fn corrin_items(state: &mut State, system: &mut System, entry: u32, unit: u32) {
     let Some(cat) = state.catalog.clone() else { return };
     let Some(active) = state.active.as_ref() else { return };
     let m = &mut system.memory;
@@ -1398,6 +1407,21 @@ fn corrin_items(state: &mut State, system: &mut System, entry: u32) {
     }
     if std::env::var_os("FATES_RANDO_TEXTLOG").is_some() {
         log::info!("randomizer: dispos items for {}", sprites::sjis_text(&pid));
+    }
+    // issues #22: a unit of the run's, by its own class
+    if unit != 0 && m.is_readable(unit, UNIT_SIZE) && active.plan.options & plan::CLASSES != 0 {
+        let person = r32(m, unit + UNIT_PERSON);
+        let job_at = r32(m, unit + UNIT_JOB);
+        let corrin = active.corrin_at.iter().any(|&(at, _)| at == person);
+        if job_at != 0 && m.is_readable(job_at, 0x20) && (corrin || active.pool.contains_key(&person)) {
+            if let Some(job) = cat.job(r16(m, job_at + JOB_ID)) {
+                let changed = fit_weapons(&cat, m, active.base, job, entry);
+                if !changed.is_empty() {
+                    log::info!("randomizer: {} back in the army as {}, items {}", sprites::sjis_text(&pid), job.name, changed.join(", "));
+                }
+            }
+            return;
+        }
     }
     let Some(&(at, _)) = active.corrin_at.iter().find(|(at, _)| {
         let p = r32(m, at + 8);
@@ -1412,6 +1436,55 @@ fn corrin_items(state: &mut State, system: &mut System, entry: u32) {
         if !changed.is_empty() {
             log::info!("randomizer: Corrin's items for {}: {}", job.name, changed.join(", "));
         }
+    }
+}
+
+/// issues #22: UnitPool's units (as weapons.rs and hair.rs)
+const UNIT_POOL: u32 = 0x006D_9F40;
+const UNIT_SIZE: u32 = 0x140;
+const UNITS: u32 = 0xFA;
+const UNIT_PERSON: u32 = 0x9C;
+const UNIT_JOB: u32 = 0xA0;
+const JOB_ID: u32 = 0x18;
+
+/// issues #22 (GitHub: "Chapter 6 Randomizer Class & Item Bug"): Chapter 5's
+/// script ends Corrin's dragon rampage by setting the class outright,
+/// ev::UnitSetJID(player, "JID_ダークプリンセス女" / "JID_ダークプリンス男")
+/// (A005.cmb, event 23), so a randomized Corrin was a Nohr Prince(ss) again
+/// from Chapter 6 on. In a run whose Corrin has a random class, Corrin can
+/// never be in the lord's line (ids 1 to 6) by the player's doing (Corrin's
+/// Heart Seal and Master Seal classes are the random ones), only by a
+/// script's, so at each chapter file Corrin's unit in that line goes back to
+/// the random class, of the same tier.
+fn corrin_class_back(state: &mut State, system: &mut System) {
+    let Some(cat) = state.catalog.clone() else { return };
+    let Some(active) = state.active.as_ref() else { return };
+    let Some(corrin) = active.plan.corrin else { return };
+    let units = r32(&mut system.memory, crate::region::us(UNIT_POOL));
+    if units == 0 || !system.memory.is_readable(units, UNIT_SIZE * UNITS) {
+        return;
+    }
+    for i in 0..UNITS {
+        let u = units + i * UNIT_SIZE;
+        let m = &mut system.memory;
+        let person = r32(m, u + UNIT_PERSON);
+        let Some(&(_, female)) = active.corrin_at.iter().find(|&&(at, _)| at == person) else { continue };
+        let job_at = r32(m, u + UNIT_JOB);
+        if job_at == 0 || !m.is_readable(job_at, 0x20) {
+            continue;
+        }
+        let id = r16(m, job_at + JOB_ID);
+        if !(1..=6).contains(&id) {
+            continue;
+        }
+        let Some(now) = cat.job(id) else { continue };
+        let (base_class, promoted) = corrin[female as usize];
+        let Some(new) = cat.job(if now.promoted { promoted } else { base_class }) else { continue };
+        if new.id == id {
+            continue;
+        }
+        w32(m, u + UNIT_JOB, active.base.wrapping_add(new.offset));
+        log::info!("randomizer: Corrin's class was set to {} by the chapter's script: {} again", now.name, new.name);
     }
 }
 

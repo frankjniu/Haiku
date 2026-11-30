@@ -31,6 +31,18 @@ impl App {
             self.fates_refresh_env();
         }
         self.fates_code_mods_poll(); // codemods: the compile, and the restart after it
+        // issues #23: code mods on that can't run, said at the start (their
+        // saves are apart, so the game's own show); compiled at once when
+        // that is all they need, on the Mods page, then the restart
+        if self.game.is_some() && self.menus.message.is_none() {
+            if let Some(note) = self.fates.code.saves_note.take() {
+                self.menus.message = Some(note);
+                if std::mem::take(&mut self.fates.code.compile_at_start) {
+                    self.fates.open_mods = true;
+                    let _ = self.fates_code_mods_ready();
+                }
+            }
+        }
         self.fates_mods_poll(); // hdpacks: downloads unpacked meanwhile
         if self.fates.refresh_env {
             self.fates.refresh_env = false;

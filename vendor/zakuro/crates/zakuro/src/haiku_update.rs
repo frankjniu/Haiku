@@ -1234,6 +1234,13 @@ mod tests {
         assert!(!newer("1.4.2", "1.4.2"));
         assert!(!newer("v1.4.2", "1.4.2"));
         assert!(!newer("1.4.1", "1.4.2"));
+        // release143: 1.4.3 is offered to 1.4.2 and 1.4.1, and not to itself
+        assert!(newer("1.4.3", "1.4.2"));
+        assert!(newer("v1.4.3", "1.4.2"));
+        assert!(newer("1.4.3", "1.4.1"));
+        assert!(!newer("1.4.3", "1.4.3"));
+        assert!(!newer("v1.4.3", "1.4.3"));
+        assert!(!newer("1.4.2", "1.4.3"));
         assert!(newer("1.10", "1.9"));
         assert!(newer("1.4.1-beta.11", "1.4.1-beta.2"));
         assert!(newer("1.4.1-rc.1", "1.4.1-beta.2"));

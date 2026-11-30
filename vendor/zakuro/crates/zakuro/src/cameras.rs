@@ -63,6 +63,10 @@ const CAM_ORBIT: u32 = 0;
 const CAM_FLY: u32 = 1;
 
 const CAM_BATTLE: u32 = 1;
+/// issues #25: a battle scene with a menu of the game's up in it (the
+/// skill to forget after a level-up, its Yes/No): the D-pad, the circle
+/// pad and L/R are the menu's, not the fly camera's
+const CAM_BATTLE_MENU: u32 = 6;
 const CAM_CASTLE: u32 = 2;
 /// qol5: My Castle, walking around: its free camera's input
 const CAM_CASTLE_ROAM: u32 = 3;
@@ -104,6 +108,8 @@ struct State {
     reset: bool,
     look: [f32; 2],
     battle_seen: Option<(Instant, u64)>,
+    /// issues #25: when the game last said a menu is up in the battle
+    battle_menu_seen: Option<(Instant, u64)>,
     castle_seen: Option<(Instant, u64)>,
     /// polls so far, the headless clock
     polls: u64,
@@ -197,6 +203,16 @@ impl State {
     fn fly_live(&self) -> bool {
         self.fly && self.free_live()
     }
+    /// issues #25: a menu of the game's is up in the battle: the left
+    /// stick, the D-pad and L/R are the game's even with the fly camera
+    /// on (else the menu cannot move: GitHub #25)
+    fn battle_menu_live(&self) -> bool {
+        self.live(self.battle_menu_seen)
+    }
+    /// the fly camera takes the left stick, the D-pad and L/R
+    fn fly_moves(&self) -> bool {
+        (self.fly_live() && !self.battle_menu_live()) || self.castle_free_live()
+    }
 }
 
 /// the settings, whenever they change.
@@ -255,7 +271,7 @@ pub fn poll(window_height: f32) {
             state.orbit[0] += stick[0] * STICK_ORBIT * dt;
             state.orbit[1] += stick[1] * STICK_ORBIT * dt;
             let zoom = (zoom_in as i32 - zoom_out as i32) as f32 * BUTTON_ZOOM * dt;
-            if state.fly {
+            if state.fly && state.fly_moves() {
                 // the left stick and the D-pad move, R and L rise and sink
                 use zakuro_core::services::hid::PadState;
                 let held = |button: PadState| snapshot.buttons.contains(button) as i32 as f32;
@@ -267,7 +283,7 @@ pub fn poll(window_height: f32) {
                 state.mv[1] += (y + m[1]).clamp(-1.0, 1.0) * dt;
                 state.mv[2] += (z + m[2]).clamp(-1.0, 1.0) * dt;
                 state.dolly += zoom;
-            } else {
+            } else if !state.fly {
                 state.zoom += zoom;
             }
             if reset {
@@ -384,7 +400,7 @@ pub fn script(kind: &str, a: f32, b: f32) {
 /// camera is out (either style) Corrin's walking gets none of them either.
 pub fn mask_game_input(input: &mut zakuro_core::services::hid::InputState) {
     use zakuro_core::services::hid::PadState;
-    if with(|state| state.fly_live() || state.castle_free_live()) {
+    if with(|state| state.fly_moves()) {
         input.buttons &= !(PadState::UP | PadState::DOWN | PadState::LEFT | PadState::RIGHT | PadState::L | PadState::R);
         input.circle_x = 0.0;
         input.circle_y = 0.0;
@@ -497,8 +513,14 @@ pub unsafe extern "C" fn game_hook(frame: *mut CamFrame) {
         match frame.context {
             CAM_QUERY_BATTLE => frame.enabled = state.free_camera as u32,
             CAM_QUERY_CASTLE => frame.enabled = state.castle_walk as u32,
-            CAM_BATTLE => {
+            CAM_BATTLE | CAM_BATTLE_MENU => {
                 frame.enabled = state.free_camera as u32;
+                if frame.context == CAM_BATTLE_MENU {
+                    if !state.battle_menu_live() && state.log {
+                        eprintln!("[cameras] a menu in the battle: the D-pad and the stick are the game's");
+                    }
+                    state.battle_menu_seen = Some((Instant::now(), state.polls));
+                }
                 if !state.live(state.battle_seen) && state.log {
                     eprintln!("[cameras] a battle scene: the free camera {}", if state.free_camera { "is on" } else { "is off" });
                 }
@@ -559,8 +581,13 @@ pub unsafe extern "C" fn game_hook(frame: *mut CamFrame) {
 mod tests {
     use super::*;
 
+    /// the tests share the one camera state
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     #[test]
     fn input_reaches_the_game_only_while_its_context_is_live() {
+        let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        with(|state| *state = State { height: 720.0, ..State::default() });
         let mut pc = crate::settings::PcSettings::default();
         assert!(!pc.battle_free_camera, "off by default");
         assert!(pc.castle_walk, "walking on by default");
@@ -623,5 +650,49 @@ mod tests {
         with(|state| state.free_camera_key());
         assert_eq!(take_castle_toggled(), Some(None));
         assert!(!with(|state| state.free_camera), "still not the battle setting in My Castle");
+    }
+
+    /// issues #25: with the fly camera on in a battle, the skill-forget menu
+    /// after a level-up (and its Yes/No) gets the D-pad and the stick; the
+    /// fight itself does not
+    #[test]
+    fn a_menu_in_the_battle_keeps_the_dpad() {
+        let _serial = SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        with(|state| *state = State { height: 720.0, ..State::default() });
+        use zakuro_core::services::hid::{InputState, PadState};
+        let mut pc = crate::settings::PcSettings::default();
+        pc.battle_free_camera = true;
+        pc.free_camera_orbit = false;
+        configure(&pc);
+        fixed_step();
+        let battle = |context| {
+            let mut frame = CamFrame { size: std::mem::size_of::<CamFrame>() as u32, context, ..CamFrame::default() };
+            unsafe { game_hook(&mut frame) };
+            frame
+        };
+        let masked = || {
+            let mut input = InputState { circle_y: 1.0, buttons: PadState::DOWN | PadState::A, ..Default::default() };
+            mask_game_input(&mut input);
+            (input.circle_y, input.buttons)
+        };
+        // the fight: the fly camera has the D-pad (A always reaches the game)
+        assert_eq!(battle(CAM_BATTLE).enabled, 1);
+        assert_eq!(masked(), (0.0, PadState::A));
+        // the menu is up: the game has them, and the camera does not move
+        let frame = battle(CAM_BATTLE_MENU);
+        assert_eq!(frame.enabled, 1, "the free view stays where it is");
+        assert_eq!(masked(), (1.0, PadState::DOWN | PadState::A));
+        with(|state| state.script_move = [0.0, 0.0, 1.0]);
+        poll(0.0);
+        with(|state| state.script_move = [0.0; 3]);
+        assert_eq!(battle(CAM_BATTLE_MENU).mv, [0.0; 3], "no flying while the menu is up");
+        // the menu closed: a quarter second later the camera has them again
+        for _ in 0..20 {
+            poll(0.0);
+            battle(CAM_BATTLE);
+        }
+        assert_eq!(masked(), (0.0, PadState::A));
+        pc.battle_free_camera = false;
+        configure(&pc);
     }
 }

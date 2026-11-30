@@ -62,6 +62,13 @@ pub struct CodeModsState {
     pub restart_after: bool,
     /// the consent dialog's question, while it is up: the download's size.
     pub asking: Option<Ask>,
+    /// issues #23: code mods on that keep saves of their own but can't run
+    /// this start: what the player is told when the game starts (else they
+    /// see the game's own saves, older, and think their progress is lost)
+    pub saves_note: Option<String>,
+    /// issues #23: and they only need compiling again (Haiku was updated,
+    /// or the code mods changed): compiled at once, then the restart
+    pub compile_at_start: bool,
 }
 
 /// zigdl: the compiler question: Zig's download size, and whether the
@@ -82,6 +89,27 @@ pub fn download_text(ask: Ask) -> String {
         return format!("Code mods need a compiler. Zig is a one-time download of {mb}\u{a0}MB and compiles code mods in under a minute. The compiler that came with Haiku needs no download, but a big code mod takes several minutes. You can change this on the Mods page.");
     }
     format!("Code mods need a compiler: a one-time download of {mb}\u{a0}MB from ziglang.org. Download it now?")
+}
+
+/// issues #23: what the player is told at the start when code mods on
+/// that keep saves of their own can't run (stale: they only need compiling
+/// again, which starts at once).
+pub fn saves_note(names: &[String], folder: &str, stale: bool) -> String {
+    let one = names.len() == 1;
+    let who = match names {
+        [] => String::new(),
+        [only] => only.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    let (its, they, runs, them) = if one { ("Its", "it", "runs", "it") } else { ("Their", "they", "run", "them") };
+    let saves = format!(
+        "{its} saves are kept apart from the game's own, in userdata\\haiku\\user-mods\\{folder}, and are safe: until {they} {runs} again, the saves you see are the game's own."
+    );
+    if stale {
+        format!("{who} must be compiled again for this version of Haiku before {they} can run. That starts now on the Mods page and takes a minute or two, then the game restarts with {them}. {saves}")
+    } else {
+        format!("{who} can't run this time: see the note in Options > Mods. {saves}")
+    }
 }
 
 /// zigdl: the answers to the question.
@@ -193,6 +221,7 @@ impl App {
         let Some(linked) = self.linked else {
             leave_out(&mut self.fates.mods, &using, "Code mods need the recompiled game, which this build doesn't have.");
             self.fates.mods.check();
+            self.fates_code_saves_note(false); // issues #23
             return CodeMods::default();
         };
         let base = match codemods::base(&linked) {
@@ -200,6 +229,7 @@ impl App {
             Err(error) => {
                 leave_out(&mut self.fates.mods, &using, &format!("Its code can't be checked: {error}."));
                 self.fates.mods.check();
+                self.fates_code_saves_note(false); // issues #23
                 return CodeMods::default();
             }
         };
@@ -209,6 +239,7 @@ impl App {
             Err(error) => {
                 leave_out(&mut self.fates.mods, &using, &format!("Its code can't be applied: {error}."));
                 self.fates.mods.check();
+                self.fates_code_saves_note(false); // issues #23
                 return CodeMods::default();
             }
         };
@@ -216,7 +247,11 @@ impl App {
         // modfix: the code mods that failed to compile with the others are
         // left out, and the others run without them (never all of them for
         // one that can't be compiled); their notes say why
-        let build_now = self.options.headless.is_some() || std::env::var("FATES_CODEMODS_BUILD").is_ok_and(|value| value == "1");
+        // issues #23: FATES_CODEMODS_BUILD=0 has a headless test start as a
+        // window does (nothing compiled before the game starts)
+        let build_env = std::env::var("FATES_CODEMODS_BUILD").ok();
+        let build_now = (self.options.headless.is_some() && build_env.as_deref() != Some("0")) || build_env.as_deref() == Some("1");
+        let mut stale = false; // issues #23: only not compiled yet
         let left_alone = |list: &mut crate::haiku_mods::ModList, failed: &[(usize, codemods::Failure)]| {
             let fresh: Vec<(usize, codemods::Failure)> = failed.iter().filter(|(index, _)| !list.left_out.contains(&list.mods[*index].id)).cloned().collect();
             for (index, failure) in fresh {
@@ -252,7 +287,10 @@ impl App {
                     match codemods::last_failure(plan.key) {
                         Some(failure) => leave_out_failed(list, &patching, &failure, " Choose Apply and Restart to try again."),
                         None if build_now => leave_out(list, &patching, "Its code isn't compiled, and there is no compiler: open the Mods screen and choose Apply and Restart."),
-                        None => leave_out(list, &patching, "Its code isn't compiled yet: choose Apply and Restart to compile it."),
+                        None => {
+                            leave_out(list, &patching, "Its code isn't compiled yet: choose Apply and Restart to compile it.");
+                            stale = true; // issues #23
+                        }
                     }
                     break;
                 }
@@ -314,7 +352,46 @@ impl App {
         }
         zakuro_core::codemods::set_running(running, codemods::failed_path(data_dir.as_deref()));
         list.check();
+        self.fates_code_saves_note(stale); // issues #23
         mods
+    }
+
+    /// issues #23 (GitHub: "Losing progress by updating Haiku"): a code mod
+    /// that changes the game's code keeps saves of its own
+    /// (userdata/haiku/user-mods/<ids>), and the game's own saves
+    /// (userdata/haiku/user) are used whenever no code mod runs. When one
+    /// that is on couldn't run at a start, the game used the game's own
+    /// saves without a word: older ones, so the player saw their progress
+    /// gone ("back to Chapter 5"). That happened after every update that
+    /// changes the game's code (the compiled code mods were for the old
+    /// code, so they were "not compiled yet" and left out until Apply and
+    /// Restart), and after a change of the code mods' order or versions
+    /// (other patched code, another key). Now the player is told when the
+    /// game starts, and code mods that only need compiling again are
+    /// compiled at once, the game restarting with them and their saves.
+    /// Their saves were never touched.
+    fn fates_code_saves_note(&mut self, stale: bool) {
+        self.fates.code.saves_note = None;
+        self.fates.code.compile_at_start = false;
+        let list = &self.fates.mods;
+        let out: Vec<usize> = (0..list.mods.len())
+            .filter(|&index| list.uses_code(index) && list.left_out.contains(&list.mods[index].id))
+            .filter(|&index| list.mods[index].code_files.as_ref().is_some_and(|files| files.changes_code()))
+            .collect();
+        if out.is_empty() {
+            return;
+        }
+        let names: Vec<String> = out.iter().map(|&index| list.mods[index].name.clone()).collect();
+        // the folder of the whole set that is on (one of two left out still
+        // moves the other's saves to a folder of its own)
+        let ids: Vec<String> = (0..list.mods.len())
+            .filter(|&index| list.uses_code(index) && list.mods[index].code_files.as_ref().is_some_and(|files| files.changes_code()))
+            .map(|index| list.mods[index].id.clone())
+            .collect();
+        let note = saves_note(&names, &codemods::saves_folder(&ids), stale);
+        log::warn!("codemods: {note}");
+        self.fates.code.saves_note = Some(note);
+        self.fates.code.compile_at_start = stale && self.options.headless.is_none();
     }
 
     /// after the game is loaded: what the loader said about the code mods,
@@ -524,5 +601,22 @@ impl App {
         self.fates.env.mods = super::mods::ModsView::of(&self.fates.mods);
         self.fates.env.mods.job = self.fates.code.job.as_ref().map(JobView::of);
         self.fates.env.mods.ask_download = self.fates.code.asking;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// issues #23: the start's note names the code mods and where their
+    /// saves are, one or several
+    #[test]
+    fn the_saves_note_says_where_the_saves_are() {
+        let one = saves_note(&["FE1".to_owned()], "FE1", true);
+        assert!(one.starts_with("FE1 must be compiled again"), "{one}");
+        assert!(one.contains("Its saves are kept apart") && one.contains(r"userdata\haiku\user-mods\FE1") && one.contains("until it runs again"), "{one}");
+        let two = saves_note(&["A".to_owned(), "B".to_owned()], "A+B", false);
+        assert!(two.starts_with("A and B can't run this time"), "{two}");
+        assert!(two.contains("Their saves") && two.contains("until they run again"), "{two}");
     }
 }

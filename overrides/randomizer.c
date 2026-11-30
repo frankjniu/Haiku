@@ -437,10 +437,12 @@ RECOMP_OVERRIDE(0x003D7AB0) {
    that already exists its items (Corrin's, whose unit the avatar creator
    made). With Corrin's class randomized, a weapon the class can't use
    becomes one it can, as for placed units. Only while a run is
-   randomized. */
+   randomized. issues #22: the unit (r0) goes too, so a unit of the run's
+   that comes back to the army (Unit::Reinstate: Jakob or Felicia in
+   Chapter 6) gets weapons its class can use. */
 RECOMP_OVERRIDE(0x003D8C38) {
     if (haiku_rando_hook && haiku_rando_active && ctx->r[1])
-        haiku_rando_hook(ctx, RZ_DISPOS_ITEMS, ctx->r[1], 0);
+        haiku_rando_hook(ctx, RZ_DISPOS_ITEMS, ctx->r[1], ctx->r[0]);
     CALL(RECOMP_ORIGINAL(0x003D8C38));
 }
 

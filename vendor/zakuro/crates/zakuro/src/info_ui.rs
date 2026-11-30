@@ -55,6 +55,10 @@ pub mod word {
     pub const TICK_MAX: usize = 429;
     pub const MAPS: usize = 430;
     pub const BEGIN_MAX: usize = 431;
+    /// issues #24: hard failures given up for their situation alone
+    pub const HARD_SKIPS: usize = 432;
+    /// issues #24: maps whose lines were off, turned on again at a new turn
+    pub const TURN_RETRIES: usize = 433;
     pub const COUNT: usize = 512;
 }
 
@@ -132,6 +136,9 @@ pub fn apply(pc: &PcSettings) {
     // lines4: FATES_INFO_RUN_DELAY=<us> makes each prediction run that much
     // longer (tests: a slower PC)
     write(501, env_u32("FATES_INFO_RUN_DELAY").unwrap_or(0));
+    // issues #24: FATES_INFO_FAIL_EVERY=<n> has every nth new situation's
+    // prediction fail as one whose AI runs out of its budget (tests)
+    write(502, env_u32("FATES_INFO_FAIL_EVERY").unwrap_or(0));
 }
 
 /// the counts for the end of a headless run.
@@ -139,7 +146,7 @@ pub fn summary() -> Option<String> {
     HOOKS.get()?;
     let r = |i| read(i).unwrap_or(0);
     Some(format!(
-        "info-ui: lines mode {}, predictions {} ({} abandoned, last {} us, {} pages copied, {} svcs), decisions {}, lines drawn {}; growth {} (unit status draws {}); vowperf: longest run {} us, most instructions in an AI call {}, off {}; predict: nested returns {}, given up at a bad access {} (last {:08X}); lines4: maps {}, off for a map {}, run lately {} us, longest tick {} us, first runs waiting for the cursor {}, vote runs put off {}, picking ticks {} ({} not yet showing the tile's lines), copy made in {} us",
+        "info-ui: lines mode {}, predictions {} ({} abandoned, last {} us, {} pages copied, {} svcs), decisions {}, lines drawn {}; growth {} (unit status draws {}); vowperf: longest run {} us, most instructions in an AI call {}, off {}; predict: nested returns {}, given up at a bad access {} (last {:08X}); lines4: maps {}, off for a map {}, run lately {} us, longest tick {} us, first runs waiting for the cursor {}, vote runs put off {}, picking ticks {} ({} not yet showing the tile's lines), copy made in {} us; issues #24: situations given up alone {}, on again at a new turn {}",
         r(word::MODE),
         r(word::RUNS),
         r(word::ABORTS),
@@ -164,7 +171,9 @@ pub fn summary() -> Option<String> {
         r(word::VOTE_WAITS),
         r(word::PICK_TICKS),
         r(word::PICK_BEHIND),
-        r(word::BEGIN_MAX)
+        r(word::BEGIN_MAX),
+        r(word::HARD_SKIPS),
+        r(word::TURN_RETRIES)
     ))
 }
 

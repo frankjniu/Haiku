@@ -88,6 +88,7 @@ enum {
     CAM_CASTLE = 2,          /* the castle's third-person view: input */
     CAM_CASTLE_ROAM = 3,     /* qol5: My Castle, walking around (free roam or the view): the free camera's input */
     CAM_CASTLE_IDLE = 4,     /* qol5: My Castle, but not walking around (a menu, a building, a scene) */
+    CAM_BATTLE_MENU = 6,     /* issues #25: a battle scene, with a menu of the game's up in it: the menu's input */
 };
 
 typedef struct {
@@ -193,6 +194,44 @@ static uint32_t find_proc(Context *ctx, uint32_t hash) {
         depth = 0;
     }
     return 0;
+}
+
+/* issues #25: whether a live proc has one of these names (one walk, as
+ * find_proc's) */
+static int any_proc(Context *ctx, const uint32_t *hashes, int n) {
+    uint32_t stack[64];
+    int depth = 0, seen = 0;
+    for (int root = 0; root < 3; root++) {
+        uint32_t proc = mem_read32(ctx, PROC_ROOTS + 4 * root);
+        if (proc) stack[depth++] = proc;
+        while (depth > 0 && seen < 4096) {
+            uint32_t p = stack[--depth];
+            seen++;
+            uint32_t h = mem_read32(ctx, p + 0x2C);
+            for (int i = 0; i < n; i++)
+                if (h == hashes[i] && !(mem_read32(ctx, p + 0x28) & 1)) return 1;
+            uint32_t next = mem_read32(ctx, p + 0x1C), child = mem_read32(ctx, p + 0x14);
+            if (next && depth < 64) stack[depth++] = next;
+            if (child && depth < 64) stack[depth++] = child;
+        }
+        depth = 0;
+    }
+    return 0;
+}
+
+/* issues #25: the menus the game opens in a battle scene, which need the
+ * D-pad and the circle pad: after a level-up, a unit with five skills that
+ * learns a sixth chooses one to forget (GrowSequence::ForgetSkill and
+ * DualForgetSkill make "SkillMenuForget"), and Forget::ACall asks Yes/No
+ * ("GameDialogYesNo"). While one is up, the fly camera must not take those
+ * inputs, or the menu cannot be moved: the softlock of GitHub #25. */
+static int battle_menu_up(Context *ctx) {
+    static uint32_t hashes[2];
+    if (!hashes[0]) {
+        hashes[0] = name_hash("SkillMenuForget");
+        hashes[1] = name_hash("GameDialogYesNo");
+    }
+    return any_proc(ctx, hashes, 2);
 }
 
 typedef struct { float x, y, z; } V3;
@@ -669,7 +708,8 @@ RECOMP_OVERRIDE(0x004DBB50) {
     if (!battle_seq) battle_seq = name_hash("BattleSeq");
     uint32_t battle = fc.enabled ? find_proc(ctx, battle_seq) : 0;
     HaikuCamFrame frame;
-    fc.enabled = ask(&frame, battle ? CAM_BATTLE : CAM_QUERY_BATTLE);
+    /* issues #25: a menu up in the battle has the D-pad and the stick */
+    fc.enabled = ask(&frame, !battle ? CAM_QUERY_BATTLE : battle_menu_up(ctx) ? CAM_BATTLE_MENU : CAM_BATTLE);
     logging = frame.log;
     if (!battle || !fc.enabled) {
         fc.engaged = 0;

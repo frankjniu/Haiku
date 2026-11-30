@@ -128,6 +128,7 @@ uint32_t info_ui_words[IU_WORDS];
 #define W_RUN_MAX 31       /* vowperf: the longest prediction run, microseconds */
 #define W_TEST_BUDGET 500  /* vowperf: tests (FATES_INFO_BUDGET): another budget for a prediction's calls */
 #define W_TEST_DELAY 501   /* lines4: tests (FATES_INFO_RUN_DELAY): microseconds added to each run, a slower PC */
+#define W_TEST_FAIL 502    /* issues #24: tests (FATES_INFO_FAIL_EVERY=N): every Nth new situation fails hard at its first run, a map whose AI is too heavy there */
 #define W_NESTED 420       /* predict: guest calls that returned through other frames (gcall) */
 #define W_BAD 421          /* predict: predictions given up at an access to nothing (unmapped, refused) */
 #define W_BAD_ADDR 422     /* predict: the last such access's address */
@@ -140,6 +141,8 @@ uint32_t info_ui_words[IU_WORDS];
 #define W_TICK_MAX 429     /* lines4: the most one tick spent predicting, microseconds */
 #define W_MAPS 430         /* lines4: maps (situations) predicted on */
 #define W_BEGIN_MAX 431    /* lines4: the longest cow_begin, microseconds (debug bit 32) */
+#define W_HARD_SKIPS 432   /* issues #24: hard failures given up for their situation alone (the map's lines go on) */
+#define W_TURN_RETRIES 433 /* issues #24: maps whose lines were off, turned on again at a new turn */
 #define W_GROWTH_RATES 16
 #define W_DECISIONS 24
 #define W_DECISION0 32
@@ -824,6 +827,22 @@ static int hard_failures;     /* runs that failed hard, this session */
 static int ever_predicted;    /* a prediction run succeeded this session */
 static uint32_t est_us;       /* lines4: what a run takes on this map lately */
 static int32_t share_us;      /* lines4: what the vote's runs may still spend of the frames' share */
+/* issues #24 (GitHub: "Targeting lines can randomly stop appearing during
+   a map", Revelation Chapter 13 with a modded campaign): one run that ran
+   out of its budget, or decided nothing, turned the lines off for the rest
+   of the map. That is right for a code mod's AI that loops on the copy (it
+   fails for every situation), but a big map's AI (many enemies, a modded
+   campaign's) can need more than the budget in one situation and not in the
+   next, and its lines were then gone until the next map or a reset. Now
+   such a run gives up its own situation only; the map's lines go off after
+   HARD_IN_A_ROW hard failures with no run made between them (a loop fails
+   every situation, so it stops as quickly as before), and a map that went
+   off tries again once at each new turn (one failing run a turn at most if
+   it still fails). The same new-turn retry applies to the bad-access rule. */
+#define HARD_IN_A_ROW 3
+static int hard_streak;       /* hard failures since the last run made, this map */
+static int hard_offs;         /* maps turned off by hard failures, this session */
+static uint32_t off_turn;     /* the turn (map::Situation +0xC) the map's lines went off in */
 /* predict: predictions given up at an access to nothing, on the map
    bad_sit; at BAD_PER_MAP of them the map's predictions are off */
 #define BAD_PER_MAP 3
@@ -948,6 +967,14 @@ static void predict_runs(Context *ctx, Prediction *p, int last) {
         gettimeofday(&r0, 0);
         p->failed = !run_fork(ctx, sp, seeds[p->runs], &p->place, p->out[p->runs], &p->count[p->runs]);
         restore(ctx, &saved);
+        /* issues #24, tests: a situation whose AI runs out of its budget */
+        if (info_ui_words[W_TEST_FAIL] && p->runs == 0) {
+            static uint32_t situations;
+            if (++situations % info_ui_words[W_TEST_FAIL] == 0) {
+                p->failed = 1;
+                fork_hard_failure = 1;
+            }
+        }
         if (p->failed && cow_bad_seen) {
             bad_addr = cow_bad_addr;
             bad_write = cow_bad_write;
@@ -984,6 +1011,7 @@ static void predict_runs(Context *ctx, Prediction *p, int last) {
         if (!p->failed) {
             p->runs++;
             ever_predicted = 1;
+            hard_streak = 0; /* issues #24 */
         }
     }
     gcall_budget = budget_before;
@@ -1010,16 +1038,26 @@ static void predict_runs(Context *ctx, Prediction *p, int last) {
             if (!info_ui_words[W_OFF])
                 info_ui_words[W_OFF_MAPS]++;
             info_ui_words[W_OFF] = 1;
+            off_turn = mem_read16(ctx, sit + 0xC); /* issues #24 */
         }
     }
     if (p->failed && fork_hard_failure) {
         hard_failures++;
-        off_sit = sit;
-        if (!info_ui_words[W_OFF])
-            info_ui_words[W_OFF_MAPS]++;
-        info_ui_words[W_OFF] = !ever_predicted && hard_failures >= 2 ? 2 : 1;
-        if (iu_debug(1))
-            fprintf(stderr, "info-ui: the AI fails on the copy: predictions off %s\n", info_ui_words[W_OFF] == 2 ? "for the session" : "for this map");
+        /* issues #24: the situation alone, unless they fail in a row */
+        if (++hard_streak < HARD_IN_A_ROW) {
+            info_ui_words[W_HARD_SKIPS]++;
+            if (iu_debug(1))
+                fprintf(stderr, "info-ui: the AI fails on the copy in this situation (%d in a row): its lines are left out\n", hard_streak);
+        } else {
+            off_sit = sit;
+            off_turn = mem_read16(ctx, sit + 0xC);
+            if (!info_ui_words[W_OFF])
+                info_ui_words[W_OFF_MAPS]++;
+            hard_offs++;
+            info_ui_words[W_OFF] = !ever_predicted && hard_offs >= 2 ? 2 : 1;
+            fprintf(stderr, "info-ui: the AI fails on the copy %d times in a row: predictions off %s\n", hard_streak,
+                    info_ui_words[W_OFF] == 2 ? "for the session" : "until the next turn");
+        }
     }
     struct timeval t1;
     gettimeofday(&t1, 0);
@@ -1054,6 +1092,7 @@ static void map_reset(void) {
     off_sit = 0;
     bad_sit = 0;
     bad_on_map = 0;
+    hard_streak = 0; /* issues #24 */
     est_us = 0;
     share_us = 0;
     info_ui_words[W_EST] = 0;
@@ -1088,6 +1127,19 @@ static void predict_tick(Context *ctx, const Place *place, int picking) {
         map_reset();
         if (iu_debug(1))
             fprintf(stderr, "info-ui: a new map: map::Situation %08X\n", sit);
+    }
+    /* issues #24: off for this map: tried again once at each new turn;
+       one more failure turns it off again (the streak and the bad-access
+       count one short of their limits) */
+    if (info_ui_words[W_OFF] == 1 && mem_read16(ctx, sit + 0xC) != off_turn) {
+        info_ui_words[W_OFF] = 0;
+        info_ui_words[W_TURN_RETRIES]++;
+        if (hard_streak >= HARD_IN_A_ROW)
+            hard_streak = HARD_IN_A_ROW - 1;
+        if (bad_sit == sit && bad_on_map >= BAD_PER_MAP)
+            bad_on_map = BAD_PER_MAP - 1;
+        cache_clear();
+        fprintf(stderr, "info-ui: turn %u: predictions on again\n", mem_read16(ctx, sit + 0xC));
     }
     /* vowperf: off for this map or the session */
     if (info_ui_words[W_OFF]) {
