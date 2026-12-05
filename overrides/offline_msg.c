@@ -60,15 +60,30 @@ static const uint16_t offline_text_it[] =
 /* jpprep: the Japanese game's (it has no Lang::Folder) */
 static const uint16_t offline_text_ja[] =
     u"このバージョンでは\nオンライン機能を利用できません。";
+/* rev7 (GitHub #30): the route purchase (link::ec::pcsroute), which the
+   game starts when a route's DLC content isn't on the device: the
+   Japanese Special Edition's Revelation without its DLC. The native layer
+   answers OFFLINE_ROUTE_MISSING for it (pcos/online.rs, routes.rs). */
+#define OFFLINE_ROUTE_MISSING       2u     /* pcos::online::Answer::RouteMissing */
+static const uint16_t route_text_en[] =
+    u"This route isn't installed. Add the\nDLC that has Revelation in Haiku\nSetup (Change dump or DLC).";
+static const uint16_t route_text_ja[] =
+    u"このルートのデータがありません。\n透魔王国を含むDLCを\nHaiku Setupで追加してください。";
+
 int haiku_code_is_jpn(void); /* eur_region.c */
 int haiku_jpn_japanese(void); /* jpn2: jpn_text.c */
 
 /* HomeButton::StartErrEulaApplet(ProcInst* parent, int code) */
 RECOMP_OVERRIDE(0x0017CC4C) {
     const uint32_t parent = ctx->r[0], code = ctx->r[1];
-    if (os_native_hook && os_native_hook(ctx, OFFLINE_ERROR_DISPLAY) && ctx->r[0] == OFFLINE_NOT_AVAILABLE) {
+    if (os_native_hook && os_native_hook(ctx, OFFLINE_ERROR_DISPLAY) && (ctx->r[0] == OFFLINE_NOT_AVAILABLE || ctx->r[0] == OFFLINE_ROUTE_MISSING)) {
         const uint16_t *text = offline_text_en;
         uint32_t length = sizeof offline_text_en / 2; /* with the terminating zero */
+        if (ctx->r[0] == OFFLINE_ROUTE_MISSING) { /* rev7 */
+            const int ja = haiku_code_is_jpn() && haiku_jpn_japanese();
+            text = ja ? route_text_ja : route_text_en;
+            length = ja ? sizeof route_text_ja / 2 : sizeof route_text_en / 2;
+        } else
         switch (haiku_code_is_jpn() ? 0 : mem_read8(ctx, LANG_INDEX)) {
         case 0: if (haiku_jpn_japanese()) { text = offline_text_ja; length = sizeof offline_text_ja / 2; } break; /* jpprep; jpn2: English under a translation */
         case 2: text = offline_text_fr; length = sizeof offline_text_fr / 2; break;
@@ -133,6 +148,8 @@ static int offline_is_ours(Context *ctx, uint32_t message) {
     return offline_text_is(ctx, text, offline_text_en, sizeof offline_text_en / 2)
         || offline_text_is(ctx, text, offline_text_fr, sizeof offline_text_fr / 2)
         || offline_text_is(ctx, text, offline_text_es, sizeof offline_text_es / 2)
+        || offline_text_is(ctx, text, route_text_en, sizeof route_text_en / 2) /* rev7 */
+        || offline_text_is(ctx, text, route_text_ja, sizeof route_text_ja / 2)
         || online_message_is_ours(ctx, text); /* online2: "Characters modified with cheats..." */
 }
 

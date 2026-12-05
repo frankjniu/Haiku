@@ -1073,17 +1073,58 @@ pub fn resolve(binds: &PadButtons, positional: bool, reading: &PadReading, deadz
     PadOutput { buttons, circle: dead_zone(reading.left, deadzone), right_stick: dead_zone(reading.right, deadzone), actions }
 }
 
-/// what to show for one of the console's buttons in prompts: the key or
-/// controller button it is on in the given glyph set.
-pub fn prompt_name(button: PadState, glyphs: GlyphSet, keys: &Keys, pad: &PadButtons, layout: ButtonLayout) -> String {
+/// xboxglyphs: what a prompt shows for one of the console's buttons: the
+/// controller button it is on (by the glyph set's family, where the layout
+/// puts it), the key, or nothing bound.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GlyphLabel {
+    Pad(Family, PadButton),
+    Key(KeyCode),
+    Unbound,
+}
+
+/// xboxglyphs: the console's buttons the game draws pictures of (its UI
+/// atlas's A/B/X/Y, L, R and START; the message boxes' coin is A).
+pub const GLYPH_BUTTONS: [PadState; 7] = [PadState::A, PadState::B, PadState::X, PadState::Y, PadState::L, PadState::R, PadState::START];
+
+impl GlyphSet {
+    /// xboxglyphs: what the set's own pictures show, each of
+    /// GLYPH_BUTTONS': the default bindings under the layout the family
+    /// has by itself (Xbox A on the 3DS A, the keyboard's Z/X/C/V, Q/E,
+    /// Tab).
+    pub fn home(self) -> [GlyphLabel; 7] {
+        let pad = PadButtons::default();
+        let keys = Keys::default();
+        GLYPH_BUTTONS.map(|button| glyph_label(button, self, &keys, &pad, ButtonLayout::Auto))
+    }
+}
+
+/// xboxglyphs: what to show for one of the console's buttons, in the given
+/// glyph set: the first controller button bound to it, where the layout puts
+/// it on a pad of the set's family; for the keyboard, the last key bound
+/// (the default lists end with the Z/X/C/V cluster, after Enter, Backspace
+/// and Shift, and a key the player adds goes last). The button pictures
+/// (glyphs.rs) and the prompts' names both come from this.
+pub fn glyph_label(button: PadState, glyphs: GlyphSet, keys: &Keys, pad: &PadButtons, layout: ButtonLayout) -> GlyphLabel {
     match glyphs.family() {
-        None => keys.map().iter().find(|(b, _)| *b == button).and_then(|(_, binds)| binds.first()).map_or("-".into(), key_name),
+        None => keys.map().iter().find(|(b, _)| *b == button).and_then(|(_, binds)| binds.0.last().copied()).map_or(GlyphLabel::Unbound, GlyphLabel::Key),
         Some(family) => pad
             .map()
             .iter()
             .find(|(b, _)| *b == button)
             .and_then(|(_, binds)| binds.first())
-            .map_or("-".into(), |bound| physical(bound, family.positional(layout)).name(family).to_owned()),
+            .map_or(GlyphLabel::Unbound, |bound| GlyphLabel::Pad(family, physical(bound, family.positional(layout)))),
+    }
+}
+
+/// what to show for one of the console's buttons in prompts: the key or
+/// controller button it is on in the given glyph set (xboxglyphs: the one
+/// its picture shows).
+pub fn prompt_name(button: PadState, glyphs: GlyphSet, keys: &Keys, pad: &PadButtons, layout: ButtonLayout) -> String {
+    match glyph_label(button, glyphs, keys, pad, layout) {
+        GlyphLabel::Pad(family, button) => button.name(family).to_owned(),
+        GlyphLabel::Key(key) => key_name(key),
+        GlyphLabel::Unbound => "-".into(),
     }
 }
 
@@ -1141,12 +1182,64 @@ mod tests {
         assert_eq!(name(GlyphSet::Nintendo), "A");
         assert_eq!(name(GlyphSet::Xbox), "A");
         assert_eq!(name(GlyphSet::PlayStation), "Cross");
-        assert_eq!(name(GlyphSet::Keyboard), "Enter");
+        assert_eq!(name(GlyphSet::Keyboard), "Z"); // xboxglyphs: the key its picture shows
         assert_eq!(prompt_name(PadState::B, GlyphSet::PlayStation, &keys, &pad, ButtonLayout::Auto), "Circle");
         assert_eq!(prompt_name(PadState::X, GlyphSet::Xbox, &keys, &pad, ButtonLayout::Auto), "X");
         assert_eq!(prompt_name(PadState::L, GlyphSet::PlayStation, &keys, &pad, ButtonLayout::Auto), "L1");
         // forcing positional on an Xbox pad puts A on the B button
         assert_eq!(prompt_name(PadState::A, GlyphSet::Xbox, &keys, &pad, ButtonLayout::Positional), "B");
+    }
+
+    /// xboxglyphs: the button pictures show the button that does the 3DS
+    /// button's job, by layout and binding (issue #32).
+    #[test]
+    fn glyph_labels_follow_the_layout_and_the_bindings() {
+        use GlyphLabel::{Key, Pad};
+        use PadButton::*;
+        let (keys, pad) = (Keys::default(), PadButtons::default());
+        let labels = |set, keys: &Keys, pad: &PadButtons, layout| GLYPH_BUTTONS.map(|b| glyph_label(b, set, keys, pad, layout));
+        let xbox = |b| Pad(Family::Xbox, b);
+        // the sets' own pictures: what make_glyphs.py drew
+        assert_eq!(GlyphSet::Xbox.home(), [South, East, West, North, LeftShoulder, RightShoulder, Start].map(xbox));
+        assert_eq!(GlyphSet::PlayStation.home(), [South, East, West, North, LeftShoulder, RightShoulder, Start].map(|b| Pad(Family::PlayStation, b)));
+        assert_eq!(GlyphSet::Nintendo.home(), [East, South, North, West, LeftShoulder, RightShoulder, Start].map(|b| Pad(Family::Nintendo, b)));
+        assert_eq!(GlyphSet::Keyboard.home(), [KeyCode::KeyZ, KeyCode::KeyX, KeyCode::KeyC, KeyCode::KeyV, KeyCode::KeyQ, KeyCode::KeyE, KeyCode::Tab].map(Key));
+        // auto and labels on an Xbox pad: the set's own
+        for layout in [ButtonLayout::Auto, ButtonLayout::Labels] {
+            assert_eq!(labels(GlyphSet::Xbox, &keys, &pad, layout), GlyphSet::Xbox.home());
+            assert_eq!(labels(GlyphSet::PlayStation, &keys, &pad, layout), GlyphSet::PlayStation.home());
+        }
+        // positional on an Xbox pad: the 3DS A is on Xbox B, X on Y
+        assert_eq!(labels(GlyphSet::Xbox, &keys, &pad, ButtonLayout::Positional), [East, South, North, West, LeftShoulder, RightShoulder, Start].map(xbox));
+        // and the resolution agrees with what the pad does
+        for (i, button) in GLYPH_BUTTONS.iter().enumerate().take(4) {
+            let Pad(_, physical) = labels(GlyphSet::Xbox, &keys, &pad, ButtonLayout::Positional)[i] else { panic!() };
+            assert_eq!(resolve(&pad, true, &reading(&[physical]), 0.15).buttons, *button);
+        }
+        // the user's own: positional with the game's pictures, which are right
+        assert_eq!(labels(GlyphSet::Nintendo, &keys, &pad, ButtonLayout::Positional), GlyphSet::Nintendo.home());
+        // a Switch pad on labels: its B confirms
+        assert_eq!(labels(GlyphSet::Nintendo, &keys, &pad, ButtonLayout::Labels)[0], Pad(Family::Nintendo, South));
+        // rebinding: X and Y swapped (stored by position), L on the trigger
+        let mut swapped = PadButtons::default();
+        swapped.x = Binds::of(&[West]);
+        swapped.y = Binds::of(&[North]);
+        swapped.l = Binds::of(&[LeftTrigger]);
+        let now = labels(GlyphSet::Xbox, &keys, &swapped, ButtonLayout::Auto);
+        assert_eq!(&now[2..5], &[xbox(North), xbox(West), xbox(LeftTrigger)]);
+        assert_eq!(resolve(&swapped, false, &reading(&[North]), 0.15).buttons, PadState::X);
+        // nothing bound
+        swapped.start = Binds::none();
+        assert_eq!(labels(GlyphSet::Xbox, &keys, &swapped, ButtonLayout::Auto)[6], GlyphLabel::Unbound);
+        // the keyboard: the last key bound (Z of Enter, Space, Z), a rebind
+        let mut keys2 = Keys::default();
+        keys2.a = Binds::of(&[KeyCode::KeyJ]);
+        keys2.x.add(KeyCode::Digit1);
+        let now = labels(GlyphSet::Keyboard, &keys2, &pad, ButtonLayout::Auto);
+        assert_eq!(now[0], Key(KeyCode::KeyJ));
+        assert_eq!(now[2], Key(KeyCode::Digit1));
+        assert_eq!(now[1], Key(KeyCode::KeyX));
+        assert_eq!(prompt_name(PadState::A, GlyphSet::Keyboard, &keys2, &pad, ButtonLayout::Auto), "J");
     }
 
     #[test]

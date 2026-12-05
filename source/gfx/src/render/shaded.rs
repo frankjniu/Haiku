@@ -33,6 +33,8 @@ pub(super) struct ShadedGpu {
     used: u64,
     /// gfx-terrain: samplers with a level of detail
     mip_samplers: HashMap<(Sampling, Mip), vk::Sampler>,
+    /// introfps: the vertex programs translated (vsprog.rs)
+    pub(super) progs: crate::vsprog::VsProgs,
 }
 
 const ALIGN: u64 = 256;
@@ -71,7 +73,11 @@ fn upright_shade_vert_from(source: &str) -> String {
         "gl_Position = vec4(-position.y, position.x, -position.z, position.w);",
     );
     // gfxcastle: the battle free camera's sky (freecam.rs)
-    patch(&src, "sky haze", "out_depth = position.z / position.w * depth_map.x + depth_map.y;", SKY_HAZE)
+    let src = patch(&src, "sky haze", "out_depth = position.z / position.w * depth_map.x + depth_map.y;", SKY_HAZE);
+    // camfog: the game camera's fog depth (camfog.rs)
+    let src = patch(&src, "camfog block", crate::camfog::SHADE_VERT_BLOCK.0, crate::camfog::SHADE_VERT_BLOCK.1);
+    let src = patch(&src, "camfog out", crate::camfog::SHADE_VERT_OUT.0, crate::camfog::SHADE_VERT_OUT.1);
+    patch(&src, "camfog main", crate::camfog::SHADE_VERT_MAIN.0, crate::camfog::SHADE_VERT_MAIN.1)
 }
 
 /// drawdist: the shade.vert of batches of tufts, their instances' places
@@ -100,31 +106,44 @@ mod lfgrass_tests {
             assert!(src.contains(crate::drawdist::SHADE_VERT_GLOBALS.1), "drawdist globals");
             assert!(src.contains(crate::drawdist::SHADE_VERT_UNIFORM.1), "drawdist uniform");
             assert!(src.contains("gl_Position = vec4(-position.y, position.x, -position.z, position.w);"), "upright");
+            // camfog: its three edits
+            assert!(src.contains(crate::camfog::SHADE_VERT_BLOCK.1), "camfog block");
+            assert!(src.contains(crate::camfog::SHADE_VERT_OUT.1), "camfog out");
+            assert!(src.contains(crate::camfog::SHADE_VERT_MAIN.1), "camfog main");
             assert!(!src.contains('\r'));
         }
     }
 }
 
 /// gfxcastle: the battle free camera's haze overlays (freecam.rs): the mode
-/// in the output semantics' spare slot 22 (low byte; the strength in the next,
-/// the distance haze's full reach in the high half), the dome's up in 23, ten
-/// bits a component (wide2 has the Shading block's pad). The alpha the
-/// overlay's combiners take: on the dome by the elevation, on the field by
-/// the distance from the eye (w).
+/// in the output semantics' spare slot 22 (low byte; the strength in the next;
+/// the high half: on the dome the strength of the far haze, then the sine of
+/// the elevation the ground is at the distance haze's reach (camfog); on the
+/// field the distance haze's full reach), the dome's up in 23, ten bits a
+/// component (wide2 has the Shading block's pad). The alpha the overlay's
+/// combiners take: on the dome by the elevation (above the horizon the
+/// pole's, below it the far haze, down to where the ground comes nearer than
+/// the reach, and faded out just above it), on the field by the distance
+/// from the eye (w).
 const SKY_HAZE: &str = "out_depth = position.z / position.w * depth_map.x + depth_map.y;
     uint haze = semantics[22];
     if ((haze & 0xFFu) == 1u || (haze & 0xFFu) == 2u) {
         float alpha = 0.0;
+        float strength = float((haze >> 8) & 0xFFu) / 255.0;
         if ((haze & 0xFFu) == 1u) {
             uint packed = semantics[23];
             vec3 up = vec3(float(packed & 0x3FFu), float((packed >> 10) & 0x3FFu), float((packed >> 20) & 0x3FFu)) / 511.5 - 1.0;
             float elevation = dot(normalize(inputs[0].xyz), normalize(up));
-            alpha = elevation >= 0.0 ? smoothstep(0.57, 0.88, elevation) : smoothstep(0.03, 0.42, -elevation);
+            float far_haze = float((haze >> 16) & 0xFFu) / 255.0;
+            float slope = max(float(haze >> 24) / 255.0, 0.01);
+            alpha = elevation >= 0.0
+                ? max(smoothstep(0.57, 0.88, elevation) * strength, (1.0 - smoothstep(0.0, 0.12, elevation)) * far_haze)
+                : max(smoothstep(0.03, 0.42, -elevation), 1.0 - smoothstep(slope, 2.0 * slope, -elevation)) * far_haze;
         } else {
             float reach = float(haze >> 16);
-            alpha = smoothstep(0.5 * reach, reach, position.w);
+            alpha = smoothstep(0.5 * reach, reach, position.w) * strength;
         }
-        out_color = vec4(1.0, 1.0, 1.0, alpha * float((haze >> 8) & 0xFFu) / 255.0);
+        out_color = vec4(1.0, 1.0, 1.0, alpha);
     }";
 
 /// what one shaded draw needs bound.
@@ -176,6 +195,7 @@ impl Renderer {
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&vs_code), None)
                 .map_err(vkerr("shade.vert module"))?;
             let fs_words: Vec<u32> = native3d::RASTER_FRAG.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let fs_words = crate::camfog::raster_frag(fs_words); // camfog: the free view's fog depth
             let fs = self
                 .device
                 .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&fs_words), None)
@@ -218,6 +238,13 @@ impl Renderer {
                 buffer: None,
                 used: 0,
                 mip_samplers: HashMap::new(),
+                // introfps: the vertex programs translated, into these same sources
+                progs: crate::vsprog::VsProgs::new(
+                    self.device.clone(),
+                    crate::vsprog::Templates { plain: upright_shade_vert(), batch: batch_shade_vert() },
+                    make_translated,
+                    |source| glsl_to_spirv(source, naga::ShaderStage::Vertex),
+                ),
             });
             // smooth: the listed pipelines made ahead (cache.rs); the
             // renderer that goes first stops the thread (Drop). They are
@@ -253,6 +280,7 @@ impl Renderer {
                 .map_err(|e| format!("shaded cube pipeline: {e:?}"))?;
             self.pipeline_disk.created(&self.device);
             self.shaded.as_mut().unwrap().pipelines_cube.insert(key, p);
+            self.shaded.as_mut().unwrap().progs.note(p, crate::vsprog::Spec { key, layout, fs, fs_depth, render_pass, samples: 1, shading: 0.0, batch: false }); // introfps
             return Ok(p);
         }
         // drawdist: a batch of tufts, its own shade.vert (not on the made-ahead list)
@@ -266,6 +294,7 @@ impl Renderer {
                 .map_err(|e| format!("shaded pipeline: {e:?}"))?;
             self.pipeline_disk.created(&self.device);
             self.shaded.as_mut().unwrap().pipelines_batch.insert(key, p);
+            self.shaded.as_mut().unwrap().progs.note(p, crate::vsprog::Spec { key, layout, fs, fs_depth, render_pass, samples: 1, shading: 0.0, batch: true }); // introfps
             return Ok(p);
         }
         if let Some(&p) = g.pipelines.get(&key) {
@@ -280,6 +309,7 @@ impl Renderer {
         crate::cache::note_shaded_key(key_bytes(&key));
         self.pipeline_disk.created(&self.device);
         self.shaded.as_mut().unwrap().pipelines.insert(key, p);
+        self.shaded.as_mut().unwrap().progs.note(p, crate::vsprog::Spec { key, layout, fs, fs_depth, render_pass, samples: 1, shading: 0.0, batch: false }); // introfps
         Ok(p)
     }
 
@@ -293,6 +323,7 @@ impl Renderer {
         let p = make_shaded_at(&self.device, self.pipeline_disk.cache, key, layout, vs, fs, fs_depth, render_pass, samples, shading)
             .map_err(|e| format!("shaded msaa pipeline: {e:?}"))?;
         self.pipeline_disk.created(&self.device);
+        self.shaded.as_mut().unwrap().progs.note(p, crate::vsprog::Spec { key, layout, fs, fs_depth, render_pass, samples, shading, batch }); // introfps
         Ok(p)
     }
 
@@ -365,6 +396,8 @@ impl Renderer {
     ) -> Result<Prepared, String> {
         // msaa: into the samples with a pipeline made for them
         let pipeline = if samples > 1 { self.msaa_shaded_pipeline(s, samples)? } else { self.shaded_pipeline(s.key, crate::drawdist::is_batch(s), crate::skybg::is_cube(s))? };
+        // introfps: its vertex program translated, once that pipeline is made
+        let pipeline = self.shaded.as_mut().unwrap().progs.pipeline(s, pipeline);
         // perf3: the words as their bytes in place (little-endian, as the
         // GPU reads them), not copied into a new list a byte at a time: a
         // render puts every draw's Shading, Draw and indices, and at 175
@@ -696,6 +729,12 @@ fn make_shaded(
     render_pass: vk::RenderPass,
 ) -> Result<vk::Pipeline, vk::Result> {
     make_shaded_at(device, cache, key, layout, vs, fs, fs_depth, render_pass, 1, 0.0)
+}
+
+/// introfps: a translated vertex program's pipeline, made as its
+/// interpreter pipeline was (vsprog.rs's worker)
+fn make_translated(device: &ash::Device, cache: vk::PipelineCache, spec: &crate::vsprog::Spec, vs: vk::ShaderModule) -> Result<vk::Pipeline, vk::Result> {
+    make_shaded_at(device, cache, spec.key, spec.layout, vs, spec.fs, spec.fs_depth, spec.render_pass, spec.samples, spec.shading)
 }
 
 /// msaa: make_shaded at `samples`, shading `shading` of them apart (0:

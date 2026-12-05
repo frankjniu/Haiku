@@ -1557,6 +1557,9 @@ impl Renderer {
         self.uploads.recording = false;
         self.uploads_free();
         self.frame += 1;
+        if disp == 0 {
+            crate::vsprog::top_render(); // introfps: dev, FATES_VSPROG_ALT
+        }
         self.ensure_target(disp, width, height)?;
         let pixels = (width * height * 4) as u64;
         self.ensure(3, pixels)?;
@@ -2119,6 +2122,11 @@ fn copy_region(width: u32, height: u32, aspect: vk::ImageAspectFlags) -> vk::Buf
 impl Drop for Renderer {
     fn drop(&mut self) {
         crate::cache::warm_join(); // smooth: the warm thread uses a renderer's modules
+        // introfps: the vertex programs' worker too, and what it made
+        if let Some(g) = self.shaded.as_mut() {
+            let device = self.device.clone();
+            g.progs.stop(&device);
+        }
         let _ = zakuro_gpu::wait_idle(&self.device); // smooth: keeps off the present thread
         self.msaa_destroy(); // msaa
         self.gpu_time_destroy(); // msaa

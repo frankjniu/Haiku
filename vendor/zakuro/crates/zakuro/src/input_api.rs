@@ -21,7 +21,7 @@ use std::sync::Mutex;
 
 use zakuro_core::services::hid::PadState;
 
-pub use crate::controls::{Device, Family, GlyphSet, PadButton, PcAction};
+pub use crate::controls::{Device, Family, GlyphLabel, GlyphSet, PadButton, PcAction};
 use crate::controls::{Keys, PadButtons, PadOutput};
 use crate::settings::{ButtonLayout, Glyphs};
 
@@ -141,6 +141,13 @@ pub fn prompt_name(button: PadState) -> String {
     with(|state| crate::controls::prompt_name(button, state.snapshot.glyphs, &state.keys, &state.pad, state.layout))
 }
 
+/// xboxglyphs: what each of the console's buttons the game draws pictures
+/// of (controls::GLYPH_BUTTONS) shows in `set`: the button or key it is on,
+/// as prompt_name names it.
+pub fn glyph_labels(set: GlyphSet) -> [GlyphLabel; 7] {
+    with(|state| crate::controls::GLYPH_BUTTONS.map(|button| crate::controls::glyph_label(button, set, &state.keys, &state.pad, state.layout)))
+}
+
 /// rumbles every connected controller that can: `low` and `high` are the
 /// two motors' strengths, 0..1, for `ms` milliseconds. Does nothing when
 /// `pc.rumble` is off. Safe from any thread; sent on the next frame.
@@ -233,7 +240,7 @@ mod tests {
         assert_eq!(snapshot().pressed, PadState::A);
         update(PadState::A, [false; PcAction::COUNT], [0.0; 2], &PadOutput::default(), Device::Keyboard, Vec::new());
         assert_eq!(snapshot().pressed, PadState::empty(), "held, not newly pressed");
-        assert_eq!(prompt_name(PadState::A), "Enter");
+        assert_eq!(prompt_name(PadState::A), "Z"); // xboxglyphs: the key its picture shows
         fates_pc_rumble(65535, 0, 200);
         assert_eq!(take_rumble(), vec![(65535, 0, 200)]);
         configure(false, Glyphs::Auto, ButtonLayout::Auto, &Keys::default(), &PadButtons::default());

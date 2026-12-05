@@ -131,6 +131,11 @@ pub fn dlc_available() -> bool {
 
 static LAST_GAME: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
+/// refatesvoice: the game started last, if any.
+pub fn last_game() -> Option<PathBuf> {
+    LAST_GAME.lock().ok().and_then(|game| game.clone())
+}
+
 /// remembers the game started, for available().
 pub fn started(game: &Path) {
     if let Ok(mut last) = LAST_GAME.lock() {

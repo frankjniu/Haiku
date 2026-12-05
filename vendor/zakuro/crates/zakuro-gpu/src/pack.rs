@@ -40,6 +40,26 @@ pub struct Material {
     /// over on reading.
     flipped: bool,
     state: Mutex<State>,
+    /// xboxglyphs: which picture this is, one number per Material made, so
+    /// that a renderer keeping what it read by picture tells two pictures
+    /// for the same texture apart (the controller glyphs drawn for another
+    /// layout or binding replace the same texture as the ones before).
+    id: u64,
+    /// xboxglyphs: a picture made in memory rather than read from path
+    /// (the glyphs composed at run time), made on the first read.
+    made: Option<Made>,
+}
+
+/// xboxglyphs: what makes an in-memory picture: RGBA8 rows from the top,
+/// width and height. Called on a reader thread, at most once at a time.
+pub type Make = Arc<dyn Fn() -> Result<(u32, u32, Vec<u8>), String> + Send + Sync>;
+
+#[derive(Clone)]
+struct Made(Make);
+
+fn next_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 enum State {
@@ -116,6 +136,8 @@ impl Pack {
                             path: path.clone(),
                             flipped: !config.upright,
                             state: Mutex::new(State::OnDisk),
+                            id: next_id(),
+                            made: None,
                         }));
                     }
                 }
@@ -169,12 +191,59 @@ impl Pack {
     pub fn len(&self) -> usize {
         self.materials.len()
     }
+
+    /// xboxglyphs: each picture's hash and file, in no order.
+    pub fn files(&self) -> Vec<(u64, PathBuf)> {
+        self.materials.iter().map(|(hash, material)| (*hash, material.path.clone())).collect()
+    }
+
+    /// xboxglyphs: a pack of the same pictures where `make` gives one for a
+    /// file: made in memory the first time it is drawn (on a reader thread,
+    /// never the game's), each a new picture to the renderers. `make` is
+    /// asked once per file, here; its answer runs later.
+    pub fn remade(&self, mut make: impl FnMut(u64, &Path) -> Option<(PathBuf, Make)>) -> Pack {
+        let materials = self
+            .materials
+            .iter()
+            .map(|(hash, material)| {
+                let material = match make(*hash, &material.path) {
+                    Some((name, made)) => Arc::new(Material {
+                        hash: *hash,
+                        path: name,
+                        flipped: false,
+                        state: Mutex::new(State::OnDisk),
+                        id: next_id(),
+                        made: Some(Made(made)),
+                    }),
+                    None => material.clone(),
+                };
+                (*hash, material)
+            })
+            .collect();
+        Pack { hashing: self.hashing, materials }
+    }
 }
 
 impl Material {
     /// the hash of the textures it replaces, which tells its pictures apart.
     pub fn hash(&self) -> u64 {
         self.hash
+    }
+
+    /// xboxglyphs: which picture this is (see the field).
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// the picture, from its file or made in memory.
+    fn load(&self, kept: u32) -> Result<Picture, String> {
+        match &self.made {
+            Some(Made(make)) => {
+                let (width, height, texels) = make()?;
+                picture_from(width, height, texels, kept)
+            }
+            None => read_png(&self.path, self.flipped, kept),
+        }
     }
 
     /// the picture once it has been read, and otherwise none, starting to
@@ -204,7 +273,7 @@ impl Material {
     }
 
     fn read(&self, kept: u32) {
-        let read = read_png(&self.path, self.flipped, kept);
+        let read = self.load(kept); // xboxglyphs: or made in memory
         let mut state = self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         *state = match (&*state, read) {
             (State::Broken, _) => return,
@@ -240,7 +309,7 @@ impl Material {
     /// renderer with its own threads and its own cache of what it read
     /// (the native renderer's, source/gfx/src/hd.rs).
     pub fn read_now(&self, kept: u32) -> Result<Picture, String> {
-        read_png(&self.path, self.flipped, kept)
+        self.load(kept) // xboxglyphs: or made in memory
     }
 
     /// hdpacks: the file the picture is in.
@@ -667,7 +736,7 @@ fn read_png_from<R: std::io::BufRead + std::io::Seek>(source: R, flipped: bool, 
         png::ColorType::Indexed => return Err("its palette was not expanded".to_owned()),
     };
     let (w, h) = (width as usize, height as usize);
-    let mut texels = if channels == 4 && !flipped && info.line_size == w * 4 {
+    let texels = if channels == 4 && !flipped && info.line_size == w * 4 {
         buffer.truncate(w * h * 4);
         buffer
     } else {
@@ -684,6 +753,15 @@ fn read_png_from<R: std::io::BufRead + std::io::Seek>(source: R, flipped: bool, 
         }
         texels
     };
+    picture_from(width, height, texels, kept)
+}
+
+/// a picture of RGBA8 rows from the top, halved while it is larger than
+/// kept, with its smaller sizes.
+fn picture_from(width: u32, height: u32, mut texels: Vec<u8>, kept: u32) -> Result<Picture, String> {
+    if width == 0 || height == 0 || width > MAX_SIZE || height > MAX_SIZE || texels.len() != width as usize * height as usize * 4 {
+        return Err(format!("it is {width}x{height} with {} bytes", texels.len()));
+    }
     let mut top = Level { offset: 0, width, height };
     while top.width > kept || top.height > kept {
         let smaller = halve(&mut texels, top);
@@ -995,7 +1073,7 @@ mod tests {
         let format = TextureFormat::Rgba8;
         let bytes = hash(Hashing::Bytes, &data, format, 8, 8, &mut rows).unwrap();
         let laid_out = hash(Hashing::Rows, &data, format, 8, 8, &mut rows).unwrap();
-        let material = |hash| Arc::new(Material { hash, path: PathBuf::new(), flipped: false, state: Mutex::new(State::OnDisk) });
+        let material = |hash| Arc::new(Material { hash, path: PathBuf::new(), flipped: false, state: Mutex::new(State::OnDisk), id: next_id(), made: None });
         for hashing in [Hashing::Bytes, Hashing::Rows] {
             for named in [bytes, laid_out] {
                 let pack = Pack { hashing, materials: HashMap::from([(named, material(named))]) };
@@ -1010,7 +1088,7 @@ mod tests {
     fn a_picture_let_go_of_while_read_is_not_kept() {
         let path = std::env::temp_dir().join(format!("zakuro-material-{}.png", std::process::id()));
         write_png(&path, 1, 1, &[1, 2, 3, 255]);
-        let material = Material { hash: 1, path: path.clone(), flipped: false, state: Mutex::new(State::Reading { wanted: true }) };
+        let material = Material { hash: 1, path: path.clone(), flipped: false, state: Mutex::new(State::Reading { wanted: true }), id: next_id(), made: None };
         material.release();
         material.read(4096);
         assert!(matches!(*material.state.lock().unwrap(), State::OnDisk));

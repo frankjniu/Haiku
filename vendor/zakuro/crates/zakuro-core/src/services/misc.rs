@@ -278,7 +278,12 @@ pub(crate) fn write_content_info(system: &mut System, at: u32, content: &zakuro_
     use zakuro_cpu::Bus;
     const OWNED: u32 = 0x02;
     const DOWNLOADED: u32 = 0x01;
-    let ownership = OWNED | if content.offset.is_some() { DOWNLOADED } else { 0 };
+    // rev7: owned only when the DLC holds the content. A content Haiku can't
+    // read is one the player can't play: owned but not downloaded, the game
+    // offered it (the Japanese Special Edition's Revelation at Chapter 6)
+    // and then asked to download it from the eShop before Chapter 7
+    // (GitHub #30). Not owned, it isn't offered, as on a console without it.
+    let ownership = if content.offset.is_some() { OWNED | DOWNLOADED } else { 0 };
     for (offset, word) in [
         (0, content.index as u32 | (content.flags as u32) << 16),
         (4, content.id),

@@ -69,6 +69,37 @@ pub(crate) fn translate(program: &Program, entry_point: u32, semantics: &[u32; S
     Ok(translator.shader(semantics))
 }
 
+/// introfps: a program from an entry point as the `run()` of the native
+/// renderer's shade.vert (fates-gfx), in place of its interpreter: the same
+/// globals (inputs, temps, outputs, address, condition, the block stack)
+/// and helpers, every input register read from shade.vert's `inputs` as
+/// the interpreter reads them, the uniforms through `floats` and
+/// `uniform_at`, which the caller defines. What fixes the outputs' places
+/// (the semantics) stays shade.vert's main, read as it runs.
+pub(crate) fn translate_run(program: &Program, entry_point: u32) -> Result<String, String> {
+    let mut translator = Translator::new(program, entry_point)?;
+    translator.native = true;
+    let length: usize = translator.runs.values().map(|run| run.length() as usize).sum();
+    if length > LONGEST {
+        return Err(format!("{length} reachable instructions, more than {LONGEST}"));
+    }
+    let flows = translator.flows();
+    let mut run = String::new();
+    if flows {
+        translator.dispatch(&mut run);
+    } else {
+        translator.straight(&mut run);
+    }
+    let mut out = String::with_capacity(run.len() + 64);
+    out.push_str("void run() {\n");
+    if flows {
+        out.push_str("    blocks = 0;\n");
+    }
+    out.push_str(&run);
+    out.push_str("}\n");
+    Ok(out)
+}
+
 /// a vertex shader in GLSL to SPIR-V for vkCreateShaderModule, or why not.
 /// naga can panic on some inputs, so a panic is an error too, and the caller
 /// keeps the interpreter to fall back on.
@@ -133,6 +164,8 @@ struct Translator<'a> {
     runs: BTreeMap<u32, Run>,
     /// the input registers the reachable code reads.
     read: u16,
+    /// introfps: for the native renderer's shade.vert (translate_run)
+    native: bool,
 }
 
 impl<'a> Translator<'a> {
@@ -151,7 +184,7 @@ impl<'a> Translator<'a> {
             })
             .collect();
         let runs = reachable(ops, &starts(ops, entry, flows), entry)?;
-        Ok(Translator { ops, packed: program.inputs, entry, runs, read: 0 })
+        Ok(Translator { ops, packed: program.inputs, entry, runs, read: 0, native: false })
     }
 
     /// whether anything reachable is a flow instruction, which needs the
@@ -428,7 +461,10 @@ impl<'a> Translator<'a> {
     /// source and operand read it.
     fn operand(&mut self, operand: &Operand) -> String {
         let register = operand.register;
-        let value = if register < 0x10 {
+        let value = if register < 0x10 && self.native {
+            // introfps: shade.vert's inputs, every register as it reads them
+            format!("inputs[{register}]")
+        } else if register < 0x10 {
             if self.packed & (1 << register) == 0 {
                 // nothing packed for it, shade.vert reads zero
                 "vec4(0.0)".to_owned()

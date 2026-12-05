@@ -46,6 +46,26 @@ enum Source {
 /// the next read of a file gets the style chosen.
 pub static ALTERNATE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// refatesvoice: mods' files left out of the RomFS, by their host path:
+/// set at each game start (zakuro haiku_modvoices: an English sound
+/// archive a mod gives while the Japanese voices are in effect), read when
+/// a mod's folder is laid. Empty, laying checks one flag per file.
+static SKIPPED: std::sync::RwLock<Vec<PathBuf>> = std::sync::RwLock::new(Vec::new());
+static ANY_SKIPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// refatesvoice: the mods' files (host paths) the next layering leaves out.
+pub fn set_skipped(paths: Vec<PathBuf>) {
+    ANY_SKIPPED.store(!paths.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut skipped) = SKIPPED.write() {
+        *skipped = paths;
+    }
+}
+
+/// refatesvoice: whether a mod's file at path is left out.
+fn skipped(path: &Path) -> bool {
+    ANY_SKIPPED.load(std::sync::atomic::Ordering::Relaxed) && SKIPPED.read().is_ok_and(|skipped| skipped.iter().any(|other| other == path))
+}
+
 /// tones: the path a Choice reads now, and its index.
 fn chosen(paths: &[PathBuf]) -> (usize, &Path) {
     let pick = ALTERNATE.load(std::sync::atomic::Ordering::Relaxed);
@@ -467,6 +487,9 @@ impl Tree {
                 self.lay(&path, child, changes)?;
                 continue;
             }
+            if skipped(&path) {
+                continue; // refatesvoice
+            }
             let found = if fresh { None } else { self.find_file(at, &name) };
             match found {
                 Some(leaf) => {
@@ -494,6 +517,9 @@ impl Tree {
                     None => log::warn!("mods: {} is for a directory the game doesn't have", path.display()),
                 }
                 continue;
+            }
+            if skipped(&path) {
+                continue; // refatesvoice
             }
             let Some((target, kind)) = name.rsplit_once('.') else {
                 log::warn!("mods: {} is not a patch or a stub", path.display());

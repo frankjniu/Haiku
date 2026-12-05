@@ -50,6 +50,9 @@ pub struct Caches {
 #[derive(Default)]
 pub struct TextureWatch {
     entries: HashMap<(TexRef, bool), Watched>,
+    /// xboxglyphs: the keys the textures had before the texture pack
+    /// changed, drawn while the new pack's picture is still being read
+    before: HashMap<(TexRef, bool), Watched>,
     /// gfx-terrain's textures with their smaller sizes, by their count
     mips: HashMap<(TexRef, u32), Watched>,
     pub hits: u64,
@@ -101,6 +104,7 @@ impl TextureWatch {
         }
         let watch = system.memory.watch_physical(physical, size);
         self.entries.insert((tex, flip), Watched { physical, size, watch, key });
+        self.before.remove(&(tex, flip));
     }
 
     /// `lookup` for a texture with `levels` sizes one after the other.
@@ -134,6 +138,21 @@ impl TextureWatch {
     pub fn clear(&mut self) {
         self.entries.clear();
         self.mips.clear();
+    }
+
+    /// xboxglyphs: the texture pack changed: every texture is read again
+    /// (its picture may be another now), and what each showed is kept for
+    /// `before` until then.
+    pub fn repack(&mut self) {
+        self.before = std::mem::take(&mut self.entries);
+        self.mips.clear();
+    }
+
+    /// xboxglyphs: the key the texture had before the pack changed, while
+    /// it is not read again and its bytes are the same.
+    pub fn before(&self, system: &System, tex: TexRef, flip: bool) -> Option<u64> {
+        let w = self.before.get(&(tex, flip))?;
+        system.memory.unchanged_physical(w.physical, w.size, w.watch).then_some(w.key)
     }
 }
 

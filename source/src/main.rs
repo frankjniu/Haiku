@@ -144,6 +144,8 @@ extern "C" {
     static mut bossmusic_held: u32;
     static mut bossmusic_back: u32;
     static mut drawdist_batch: fates_gfx::drawdist::Batch;
+    // camfog: overrides/cameras.c, the game's view while a free view is drawn
+    static mut cameras_fog_view: fates_gfx::camfog::FogView;
 }
 
 // qol: where each of overrides/qol.c's words is
@@ -470,6 +472,8 @@ fn wire(bound: module::Bound) -> zakuro::Linked {
     fates_gfx::install_live2d(unsafe { &mut *std::ptr::addr_of_mut!(fates_gfx_hooks_live2d) });
     // drawdist: far grass in batches, the batch overrides/drawdist.c fills
     fates_gfx::drawdist::set_batch(unsafe { std::ptr::addr_of_mut!(drawdist_batch) });
+    // camfog: the free camera's fog from the game's view (cameras.c)
+    fates_gfx::camfog::set_view(std::ptr::addr_of_mut!(cameras_fog_view));
     code
 }
 

@@ -57,12 +57,14 @@ pub mod portrait; // gfx-2d: talk portraits' cut ends faded in the wide sides
 pub mod edges; // gfx2d3: atlas quads clamped half a texel inside their cell
 pub mod sunglasses; // sunglasses: Haiku's Sunglasses drawn over the hair
 pub mod freecam; // gfxcastle: the battle free camera's sky poles and distance haze
+pub mod camfog; // camfog: a free view fogged as the game's own camera fogs the world
 pub mod castlecam; // castlecam: models the camera turned out of view, in the pictures in between
 pub mod rtpace; // rtpace: pictures in between drawn on a thread of their own in real time
 pub mod drawdist; // drawdist: far grass drawn in batches (Full Draw Distance)
 pub mod mapjit; // mapjit: dev, the map's meshes on the screen in each picture
 pub mod skybg; // skybg: the battle backdrop (dev trace)
 pub mod vein2; // vein2: dev, how pictures in between treat particle draws
+pub mod vsprog; // introfps: the game's vertex programs translated to GLSL, off the frame's path
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -225,6 +227,8 @@ struct Gfx {
     decoded_used: HashMap<(TexRef, u64), u64>,
     /// gfxcastle: the battle free camera's haze (freecam.rs)
     freecam: freecam::FreeCam,
+    /// camfog: the free view's fog (camfog.rs)
+    camfog: camfog::CamFog,
     composed: HashMap<u32, (u64, Screen)>,
     renderer: Option<Renderer>,
     /// perf3: the side queue's renderer (Renderer::new_side), for shadow
@@ -551,6 +555,7 @@ pub fn install(hooks: &mut Hooks) {
         decoded: HashMap::new(),
         decoded_used: HashMap::new(), // gfx-2d
         freecam: freecam::FreeCam::default(), // gfxcastle
+        camfog: camfog::CamFog::default(), // camfog
         composed: HashMap::new(),
         renderer: None,
         side: None, // perf3
@@ -645,7 +650,12 @@ unsafe extern "C" fn hook_frame(ctx: *mut c_void) {
         // gfx-eft: dev check (FATES_GFX_EFT_CHECK)
         g.eft_check(system, "next-frame", false);
         g.stats.frames += 1;
-        g.hd.frame(g.stats.frames); // hdpacks
+        // hdpacks; xboxglyphs: a new pack (the glyphs of another layout or
+        // controller) is drawn from the next texture read, not only for
+        // textures read for the first time
+        if g.hd.frame(g.stats.frames) {
+            g.cache.textures.repack();
+        }
         zakuro_core::moflexhd::frame(g.stats.frames); // selena: a movie picture's place stays one while pictures go there
         g.emu.frame(g.stats.frames, g.mode == Mode::Native); // gfx-final
         g.capture_check(system); // gfx-final: dev
@@ -1499,7 +1509,7 @@ impl Gfx {
                 #[allow(unused_mut)]
                 PrimDecoded::Draw(mut d) => {
                     // wide2: full-width 2D layers' sides, right after them
-                    let sides = if disp == 0 { wide2::extend_2d(&mut d, zakuro_gpu::wide::factor(), state) } else { None };
+                    let sides = if disp == 0 { wide2::extend_2d(&mut d, zakuro_gpu::wide::factor(), state, &mut |t| self.band_texture(system, t)) } else { None }; // stretchui: look
                     std::iter::once(d).chain(sides).collect::<Vec<_>>()
                 }
                 _ => Vec::new(),
@@ -1563,7 +1573,7 @@ impl Gfx {
                 #[allow(unused_mut)]
                 PrimDecoded::Draw(mut d) => {
                     // wide2: full-width 2D layers' sides, right after them
-                    let sides = if disp == 0 { wide2::extend_2d(&mut d, zakuro_gpu::wide::factor(), *state) } else { None };
+                    let sides = if disp == 0 { wide2::extend_2d(&mut d, zakuro_gpu::wide::factor(), *state, &mut |t| self.band_texture(system, t)) } else { None }; // stretchui: look
                     draws.push(d);
                     draws.extend(sides);
                 }
@@ -1859,6 +1869,13 @@ impl Gfx {
         self.note_decoded(tex, key) // gfx-2d
     }
 
+    /// stretchui: a 2D band's texture, decoded, for wide2::extend_2d to look
+    /// at its ends.
+    fn band_texture(&mut self, system: &mut System, tex: TexRef) -> Option<(u64, Arc<render::Decoded>)> {
+        let key = self.texture(system, tex)?;
+        self.decoded.get(&(tex, key)).cloned().map(|d| (key, d))
+    }
+
     /// gfx-2d: a decoded texture handed out to a frame.
     fn note_decoded(&mut self, tex: TexRef, key: Option<u64>) -> Option<u64> {
         if let Some(k) = key {
@@ -1933,6 +1950,13 @@ impl Gfx {
         let key = self.texture_oriented_read(system, tex, flip);
         if let Some(k) = key.filter(|_| !self.cache.pack_pending) {
             self.cache.textures.store(system, tex, flip, k);
+        } else if self.cache.pack_pending {
+            // xboxglyphs: the new pack's picture is still being read: what
+            // the texture showed before the pack changed stays meanwhile
+            // (not the game's own picture for a frame or two)
+            if let Some(before) = self.cache.textures.before(system, tex, flip).filter(|&before| self.decoded.contains_key(&(tex, before))) {
+                return Some(before);
+            }
         }
         key
     }
@@ -1982,8 +2006,9 @@ impl Gfx {
         let found = if hd_picture { hd::Got::None } else { self.hd.get(&raw, content, format, tex.width, tex.height, flip) };
         step(zakuro_core::moflexhd::kind::TEX_PACK);
         match found {
-            hd::Got::Ready(picture) => {
-                let key = (tex, hash ^ 0x9E37_79B9_7F4A_7C15);
+            hd::Got::Ready(picture, id) => {
+                // xboxglyphs: by the picture too, so a new one is drawn
+                let key = (tex, hash ^ 0x9E37_79B9_7F4A_7C15 ^ id.wrapping_mul(0xD6E8_FEB8_6659_FD93));
                 self.decoded.entry(key).or_insert(picture);
                 return Some(key.1);
             }
@@ -2088,8 +2113,8 @@ impl Gfx {
             let first = &raw[..sizes[0].2];
             zakuro_gpu::pack::record_native(first, format, tex.width, tex.height);
             match self.hd.get(first, fnv(first), format, tex.width, tex.height, false) {
-                hd::Got::Ready(picture) => {
-                    let key = (tex, hash ^ 0x9E37_79B9_7F4A_7C15);
+                hd::Got::Ready(picture, id) => {
+                    let key = (tex, hash ^ 0x9E37_79B9_7F4A_7C15 ^ id.wrapping_mul(0xD6E8_FEB8_6659_FD93)); // xboxglyphs
                     self.decoded.entry(key).or_insert(picture);
                     return Some(key.1);
                 }

@@ -7,6 +7,24 @@ pub(crate) mod glsl;
 #[cfg(feature = "jit")]
 mod jit;
 
+/// introfps: a program (its 4096 words and 128 operand descriptors, as
+/// shade.vert's Program block holds them) from an entry point, as the GLSL
+/// `run()` that replaces the interpreter's in the native renderer's
+/// shade.vert, or why it stays interpreted (glsl.rs `translate_run`).
+#[cfg(feature = "vulkan")]
+pub fn translate_native_run(words: &[u32], entry_point: u32) -> Result<String, String> {
+    if words.len() < PROGRAM_SIZE + DESCRIPTOR_SIZE || entry_point as usize >= PROGRAM_SIZE {
+        return Err("not a whole program".to_owned());
+    }
+    let mut unit = ShaderUnit::new();
+    unit.program.copy_from_slice(&words[..PROGRAM_SIZE]);
+    unit.descriptors.copy_from_slice(&words[PROGRAM_SIZE..PROGRAM_SIZE + DESCRIPTOR_SIZE]);
+    unit.entry_point = entry_point;
+    unit.prepare();
+    let program = unit.prepared().ok_or("the program was not decoded")?;
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| glsl::translate_run(&program, entry_point))).unwrap_or_else(|_| Err("the translation panicked".to_owned()))
+}
+
 use std::collections::HashMap;
 use std::sync::Arc;
 

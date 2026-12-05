@@ -25,7 +25,9 @@
 //! - on the field's meshes, by the distance from the eye: from half the
 //!   haze's reach to all of it (0.6 of the dome's radius; a battle's terrain
 //!   reaches about 0.45 of it from its middle), so the far terrain and its
-//!   edge melt into the same haze.
+//!   edge melt into the same haze. (camfog: not under a sky drawn with its
+//!   cube map, skybg, which has no haze: the cube's own ground meets the
+//!   terrain's edge, and hazed terrain before an unhazed sky looked wrong.)
 //!
 //! The overlay draws only where its mesh drew (depth equal, no depth write),
 //! so alpha-tested leaves stay leaves; additive and see-through draws, which
@@ -36,9 +38,11 @@
 //! target in the field camera for its Update and the game's back after
 //! (cameras.c apply_view), so the view the meshes are drawn with differs
 //! from the eye and target the camera holds only while a free view is
-//! drawn. The strength follows how far the view is from the game's (eye
-//! and direction, with a dead zone), so the hand-over back to the game's
-//! camera fades it out, and with the game's own view no draw is added.
+//! drawn. The strength follows how far the view is from the game's (camfog:
+//! the dome's top by the turn, the dome below the horizon and the field by
+//! the eye's way from the game's, against the dome, so backing out around
+//! the fight adds none), so the hand-over back to the game's camera fades it
+//! out, and with the game's own view no draw is added.
 //!
 //! `FATES_FREECAM_HAZE=0` turns it off; `FATES_FREECAM_TRACE=lo-hi[,lo-hi]`
 //! logs the views and the dome by the game's frame.
@@ -79,8 +83,14 @@ fn haze_reach() -> f32 {
 pub struct View {
     /// gfxcastle: the projection (trace)
     pub proj: [f32; 16],
-    /// 0 the game's own view, 1 a free one
+    /// 0 the game's own view, 1 a free one: by how far it has turned (the
+    /// dome above the horizon, its pole) and by how far its eye has gone
+    /// from the game's (the dome below the horizon and the field's distance
+    /// haze; camfog)
     pub strength: f32,
+    pub far_strength: f32,
+    /// camfog: the eye's height over the game's target (the ground)
+    pub height: f32,
     /// the eye the meshes are drawn from, and the dome's radius (0.9 of the
     /// game's far plane, FieldSky::OnUpdate)
     pub eye: [f32; 3],
@@ -96,6 +106,10 @@ pub struct FreeCam {
     /// the haze's colour this frame (the dome's fog colour), RGBA8
     haze_frame: u64,
     haze_color: Option<u32>,
+    /// camfog: the field's sky is drawn with its cube map and no haze over
+    /// it (skybg): the real sky to the nadir, so the field gets no distance
+    /// haze either (it hazed the far terrain in front of an unhazed sky)
+    bare_sky: bool,
     /// overlays drawn
     pub overlays: u64,
     /// perf3: overlays left out, their mesh nearer than the haze
@@ -181,17 +195,27 @@ fn read_view(system: &mut System, state: u32) -> Option<View> {
     let to = sub(game_target, game_eye);
     let reach = len(to).max(1.0);
     let game_ahead = [to[0] / reach, to[1] / reach, to[2] / reach];
-    let moved = len(sub(eye, game_eye)) / (0.5 * reach);
+    let far = f(system, camera + if bind { 0x648 } else { 0x34 });
+    let dome = if far.is_finite() && far > 0.0 { 0.9 * far } else { 0.0 };
+    let moved = len(sub(eye, game_eye));
     let turned = dot(ahead, game_ahead).clamp(-1.0, 1.0).acos() / 0.35;
     if !(moved.is_finite() && turned.is_finite()) {
         return None;
     }
-    // a dead zone: the view matrix worked back to an eye is not exact
-    let strength = smooth((moved.max(turned) - 0.05) / 0.95);
-    let far = f(system, camera + if bind { 0x648 } else { 0x34 });
-    let dome = if far.is_finite() && far > 0.0 { 0.9 * far } else { 0.0 };
+    // camfog: the pole's haze by the turn alone (a dead zone: the view
+    // matrix worked back to a direction is not exact): backing out or moving
+    // the camera shows no more of the dome's top than the game's view
+    let strength = smooth((turned - 0.05) / 0.95);
+    // camfog: the haze below the horizon and on the far field by the eye's
+    // way from the game's, against the dome: none for the steps out around
+    // the fight (it was full half the game's eye-to-target distance out, so
+    // a wheel step or two washed the field and the sky's foot lavender), all
+    // of it from a quarter of the dome (900 units in a battle), where the
+    // terrain's edge (about 0.45 of the dome from the middle) comes into view
+    let far_strength = if dome > 0.0 { smooth((moved / dome - 0.05) / 0.2) } else { 0.0 };
     let proj: [f32; 16] = std::array::from_fn(|i| f(system, camera + 0x1A8 + 4 * i as u32));
-    Some(View { proj, strength, eye, dome })
+    let height = eye[1] - game_target[1];
+    Some(View { proj, strength, far_strength, height, eye, dome })
 }
 
 /// the haze overlay of a draw: the same mesh and vertex program, the
@@ -247,6 +271,7 @@ impl crate::Gfx {
     /// gfxcastle: the haze over one DrawMesh call's draws while a free view
     /// is drawn (see the module).
     pub(crate) fn freecam_haze(&mut self, system: &mut System, model: u32, state: u32, mesh: u32, made: &mut Vec<(Draw, [Option<u64>; 3])>) {
+        self.camfog_apply(system, model, state, made); // camfog
         if !on() || made.is_empty() {
             return;
         }
@@ -264,14 +289,19 @@ impl crate::Gfx {
         if trace_on() {
             self.freecam_trace(model, mesh, sky, &view, made);
         }
-        if view.strength <= 0.0 || view.dome <= 0.0 {
+        if sky {
+            // camfog: the dome comes before the field's meshes in a frame
+            self.freecam.bare_sky = made.iter().any(|(d, _)| d.shaded.as_deref().is_some_and(crate::skybg::is_cube)) && !crate::skybg::sky_haze();
+        }
+        if view.strength.max(view.far_strength) <= 0.0 || view.dome <= 0.0 {
             return;
         }
         if self.freecam.haze_frame != frame {
             self.freecam.haze_frame = frame;
             self.freecam.haze_color = None;
         }
-        let strength = ((view.strength * 255.0).round() as u32).min(255);
+        let byte = |x: f32| ((x * 255.0).round() as u32).min(255);
+        let (strength, far_strength) = (byte(view.strength), byte(view.far_strength));
         let (mode, param) = if sky {
             // the dome's up in its own frame: its bone's second row (the
             // dome is the game's scale and turn, centred on the eye)
@@ -280,10 +310,17 @@ impl crate::Gfx {
             let row: [f32; 3] = std::array::from_fn(|i| f(system, matrices + bone as u32 * 0x30 + 16 + 4 * i as u32));
             let l = len(row);
             let up = if l.is_finite() && l > 1e-6 { [row[0] / l, row[1] / l, row[2] / l] } else { [0.0, 1.0, 0.0] };
-            (HAZE_SKY | strength << 8, pack_axis(up))
+            // camfog: below the horizon the haze goes as far down as the
+            // ground would be beyond the distance haze's reach (the eye's
+            // height over it, over the reach: the sine of that elevation)
+            let slope = (view.height.max(0.0) / (haze_reach() * view.dome)).clamp(0.0, 1.0);
+            (HAZE_SKY | strength << 8 | far_strength << 16 | byte(slope) << 24, pack_axis(up))
         } else {
             let reach = ((haze_reach() * view.dome).round() as u32).clamp(1, 0xFFFF);
-            (HAZE_FAR | strength << 8 | reach << 16, 0)
+            if far_strength == 0 || self.freecam.bare_sky {
+                return;
+            }
+            (HAZE_FAR | far_strength << 8 | reach << 16, 0)
         };
         // perf3: a small mesh (few vertices: grass, stones, the soldiers'
         // pieces, hundreds of them once the free camera backs out) wholly
@@ -352,8 +389,9 @@ impl crate::Gfx {
         let first = made.iter().find_map(|(d, _)| d.shaded.clone());
         let Some(s) = first else { return };
         eprintln!(
-            "freecam g{game} model {model:08X} mesh {mesh:08X} sky {sky} strength {:.3} eye {:?} dome {:.0} draws {} indices {} misc {:08X} fog {:08X} key {:?}",
+            "freecam g{game} model {model:08X} mesh {mesh:08X} sky {sky} strength {:.3} far {:.3} eye {:?} dome {:.0} draws {} indices {} misc {:08X} fog {:08X} key {:?}",
             view.strength,
+            view.far_strength,
             view.eye,
             view.dome,
             made.len(),

@@ -20,6 +20,7 @@ pub mod haiku_mods; // mods: Haiku's mod manager
 pub mod haiku_codemods; // codemods: code patches recompiled, native plugins
 pub mod haiku_builtin; // sunglasses: Haiku's own RomFS layer (assets/builtin)
 pub mod haiku_voices; // jpvoice: the Japanese voice layer (data/voices-ja)
+pub mod haiku_modvoices; // refatesvoice: the Japanese voices kept under a mod's English sound archive (#31)
 pub mod haiku_setup_entry; // oneexe: Options > Interface > Haiku Setup
 pub mod haiku_versions; // versions: Options > Interface > Game Version
 pub mod haiku_import; // hdpacks: downloads (split, zips of zips) unpacked into mod folders
@@ -35,6 +36,7 @@ pub mod hfr;
 mod input;
 // input: SDL3 controllers, bindings, glyphs, public input API
 pub mod controls;
+mod glyph_art; // xboxglyphs: the button pictures drawn for the layout and bindings
 mod glyphs;
 pub mod input_api;
 mod input_script;
@@ -290,7 +292,8 @@ fn run_inner(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>, preg
         if let Some(game) = &mut app.game {
             // mods: the mods' texture packs, under the game's own button pictures
             if !glyph_set.mod_textures.is_empty() {
-                glyph_set.apply(glyphs::forced().unwrap_or(controls::GlyphSet::Nintendo), &mut game.system, data_dir.as_deref(), packs);
+                let set = glyphs::forced().unwrap_or(controls::GlyphSet::Nintendo);
+                glyph_set.apply((set, input_api::glyph_labels(set)), &mut game.system, data_dir.as_deref(), packs); // xboxglyphs: and its labels
             }
             run_headless(game, frames, |game| {
                 // online: the session's news, the test's code, live input
@@ -337,8 +340,7 @@ fn run_inner(linked: Option<Linked>, overlay: Option<Box<dyn GameOverlay>>, preg
                         });
                         println!("info-ui: frame {} the growth key: growth rates {}", game.frame, if shown { "shown" } else { "hidden" });
                     }
-                    let set = glyphs::forced().unwrap_or_else(input_api::glyph_set);
-                    glyph_set.apply(set, &mut game.system, data_dir.as_deref(), packs);
+                    glyph_set.apply(glyphs::current(), &mut game.system, data_dir.as_deref(), packs); // xboxglyphs: the set and its labels
                     // qol: the Game Speed key, as the window takes it (the
                     // speed itself means nothing without a wall clock)
                     if input_api::take_action(controls::PcAction::FastForward) {
@@ -635,6 +637,8 @@ fn run_headless(game: &mut Running, frames: u64, mut each_frame: impl FnMut(&mut
         outcome = game.system.run_frame();
         times.push(frame_start.elapsed());
         ran += 1;
+        // introfps: headless frames in the timing log (FATES_SMOOTH_LOG), as windows log theirs
+        zakuro_gpu::smooth::since("emu", frame_start, ran as i64, 0.0);
         vowperf_sample::FRAME.store(ran, std::sync::atomic::Ordering::Relaxed); // vowperf
         // pulse: the moments worth keeping; after a moment was loaded the
         // replay goes on from its frame, so the same inputs play again
@@ -1249,6 +1253,7 @@ impl App {
         haiku_voices::lay(&mut config.mods, &self.active.pc, path); // jpvoice: the voice layer, under the mods
         haiku_voices::started(path); // jpvoice
         haiku_fanpatch::lay_text(&mut config.mods, path); // fanpatch: Haiku's own text kept under the mods'
+        haiku_modvoices::decide(&config.mods, path, &haiku_modvoices::chosen(&self.fates.mods)); // refatesvoice: a mod's English sound archive gives way to the Japanese voices
         // codemods2: a code mod's saves are its own, the game's are left alone
         if let Some(data) = self.data_dir.clone() {
             config.saves_dir = haiku_codemods::saves_dir(&data);
@@ -1529,7 +1534,7 @@ impl App {
 
     /// input: draws the button glyphs of the glyph set in use, when it changed.
     fn apply_glyphs(&mut self) {
-        let set = glyphs::forced().unwrap_or_else(input_api::glyph_set);
+        let set = glyphs::current(); // xboxglyphs: the set and what its pictures show
         if let Some(game) = &mut self.game {
             self.glyphs.apply(set, &mut game.system, self.data_dir.as_deref(), self.active.texture_packs);
         }

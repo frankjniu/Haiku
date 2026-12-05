@@ -942,7 +942,15 @@ fn unstretch(d: &mut crate::prim::Draw, state: u32) -> bool {
 /// draw is cut where its sides start, and the sides come back as a draw
 /// to go right after it. `k` is the upper screen's widening, `state` the
 /// prim::State it was decoded from.
-pub fn extend_2d(d: &mut crate::prim::Draw, k: f32, state: u32) -> Option<crate::prim::Draw> {
+///
+/// stretchui: `look` decodes a texture (the renderer's own cache), asked
+/// only for a band that would be extended with the sides framed or black.
+pub fn extend_2d(
+    d: &mut crate::prim::Draw,
+    k: f32,
+    state: u32,
+    look: &mut dyn FnMut(crate::prim::TexRef) -> Option<(u64, Arc<crate::render::Decoded>)>,
+) -> Option<crate::prim::Draw> {
     if crate::gfx3::corners(d, k) {
         return None; // gfx3: a corner vignette, moved to the wide screen's corners
     }
@@ -1017,6 +1025,11 @@ pub fn extend_2d(d: &mut crate::prim::Draw, k: f32, state: u32) -> Option<crate:
     let framed = crate::wide_ui::sides() != crate::wide_ui::Sides::Extend;
     // a layer about the screen's height softens down it, a band across
     let tall = bottom <= -0.9 && top >= 0.9;
+    // stretchui: with the sides framed or black, a band's end that is
+    // artwork (a text box's end cap, a corner, its rounded end) is drawn
+    // as the game made it and not carried on to the screen's edge; a plain
+    // bar (a menu's header) still carries on in its own colour
+    let mut image: Option<Option<(u64, Arc<crate::render::Decoded>)>> = None;
     let mut extra = Vec::new();
     for (q, l) in qs.iter_mut().zip(&long) {
         let qlo = l.iter().copied().fold(f32::MAX, f32::min);
@@ -1024,6 +1037,7 @@ pub fn extend_2d(d: &mut crate::prim::Draw, k: f32, state: u32) -> Option<crate:
         if qhi - qlo < unit * 18.0 { // wide-ui: 1.5 times the 12-unit strip, whatever the strip
             continue;
         }
+        let whole = *q; // stretchui: the quad before either end is cut
         for (end, sign) in [(qlo, -1.0f32), (qhi, 1.0f32)] {
             if sign * end < edge - tol || sign * end >= 1.0 {
                 continue;
@@ -1039,6 +1053,26 @@ pub fn extend_2d(d: &mut crate::prim::Draw, k: f32, state: u32) -> Option<crate:
             let across: Vec<f32> = q.iter().map(|v| clip(d, v.p)[1 - LONG]).collect();
             at_end.sort_by(|&a, &b| across[a].total_cmp(&across[b]));
             far.sort_by(|&a, &b| across[a].total_cmp(&across[b]));
+            if framed && !tall && art_ends_on() {
+                // a quad with more of its draw past this end (a box's
+                // middle, its end caps beyond) is not carried on over them
+                if sign * end < sign * (if sign < 0.0 { lo } else { hi }) - tol {
+                    if log_on() {
+                        eprintln!("stretchui band end inner: tex {:08X} end {end:.4} of {lo:.4}..{hi:.4}", tex.addr);
+                    }
+                    continue;
+                }
+                let found = image.get_or_insert_with(|| look(tex));
+                let span = (l[far[0]] - l[at_end[0]]).abs();
+                let s_col = ((unit * BAND_COLUMN) / span.max(1e-6)).min(0.5);
+                let art = match found {
+                    Some((key, img)) => end_is_art(*key, img, tex, &d.tex_matrix, &whole, [at_end[0], at_end[1]], [far[0], far[1]], s_col),
+                    None => false,
+                };
+                if art {
+                    continue;
+                }
+            }
             let mut side = *q;
             let mut cut = *q;
             for j in 0..2 {
@@ -1076,7 +1110,12 @@ pub fn extend_2d(d: &mut crate::prim::Draw, k: f32, state: u32) -> Option<crate:
         }
     }
     if extra.is_empty() {
-        if unstretched {
+        // stretchui: a full-width layer none of whose ends carries on (with
+        // the sides framed or black: its ends are artwork, or its quads lie
+        // inside its own ends) is drawn at its own size, as the game made
+        // it; DrawRect's stretch was put back (a message box's middle,
+        // which spans the 400, came out k times wide over the panels)
+        if unstretched && !framed {
             d.vertices = restretch;
         }
         return None;
@@ -1105,6 +1144,141 @@ pub fn extend_2d(d: &mut crate::prim::Draw, k: f32, state: u32) -> Option<crate:
 /// its column: past the softened copy's blur across (two passes of a 512
 /// texture's 8 texels) from the band's end.
 const BAND_COLUMN: f32 = 20.0;
+
+// ---- stretchui: a band's end that is artwork ----
+//
+// wide3 carries a band (a header or footer bar, the help line) on to the
+// screen's edge by repeating one column 20 units inside its end. That is
+// right for a plain bar, which on the 3DS ran on past the screen's edge,
+// but a box that only happens to span the 400 (a system message whose
+// window grows with its text: a translation's long line, issue #28) has
+// its end cap there: the cap's ornament was repeated out to the screen's
+// edge as stripes, the box "stretched until it touches the edges". With
+// the sides framed or black (pc.wide_sides Artwork or Black), such an end
+// is now drawn as the game made it; with Extend it carries on as before.
+//
+// An end is artwork when, from the column its side would repeat out to
+// the end itself, the texture does not stay that column: opaque texels of
+// another colour (a cap, a corner, a frame), or the band ending sharply
+// in transparency (a rounded or cut-out end). A bar that fades out
+// gradually toward the 3DS screen's edge (the Armory's header) is still a
+// bar. The answer is kept per texture content and place, so a band is
+// looked at once, not every frame.
+
+/// FATES_WIDE2_ART_ENDS=0 carries every band on, as before stretchui.
+fn art_ends_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("FATES_WIDE2_ART_ENDS").map_or(true, |v| v != "0"))
+}
+
+/// opaque enough to be part of the band's picture
+const ART_OPAQUE: u8 = 128;
+/// a colour this far (in any channel) from the column's is not the band
+/// carrying on
+const ART_COLOUR: i32 = 40;
+/// the share of texels of another colour that makes an end artwork: the
+/// menus' ornamented header and footer bars come to 0.07-0.15 (wide3
+/// carries their trims on as lines, which stays), a text box's end cap
+/// to 0.25-0.5
+const ART_SHARE: f32 = 0.2;
+/// the share of rows ending sharply (opaque to clear in one texel) that
+/// makes an end artwork
+const ART_SHARP_ROWS: f32 = 0.3;
+
+/// whether the end of band quad `q` (its vertices `at_end`, across the
+/// band, and `far` at its other end) is artwork; `s_col` is how far along
+/// the quad, from the end, its side's column is. `key` is the texture's
+/// content hash, `img` its decoded picture.
+#[allow(clippy::too_many_arguments)]
+fn end_is_art(key: u64, img: &crate::render::Decoded, tex: crate::prim::TexRef, tm: &[f32; 12], q: &[V; 4], at_end: [usize; 2], far: [usize; 2], s_col: f32) -> bool {
+    type Seen = std::collections::HashMap<(u64, [i32; 9]), bool>;
+    static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
+    let quant = |x: f32| (x * 4096.0).round() as i32;
+    let place = [
+        quant(q[at_end[0]].uv[0]),
+        quant(q[at_end[0]].uv[1]),
+        quant(q[at_end[1]].uv[0]),
+        quant(q[at_end[1]].uv[1]),
+        quant(q[far[0]].uv[0]),
+        quant(q[far[0]].uv[1]),
+        quant(q[far[1]].uv[0]),
+        quant(q[far[1]].uv[1]),
+        quant(s_col),
+    ];
+    if let Some(&art) = SEEN.lock().unwrap().as_ref().and_then(|s| s.get(&(key, place))) {
+        return art;
+    }
+    let (iw, ih) = (img.width as usize, img.height as usize);
+    if iw == 0 || ih == 0 || img.rgba.len() < iw * ih * 4 {
+        return false;
+    }
+    // texture coordinates after the texture matrix, in the game's texels
+    // (a texture pack's picture is sampled at the same places)
+    let (gw, gh) = (tex.width.max(1) as f32, tex.height.max(1) as f32);
+    let tc = |uv: [f32; 2]| [tm[0] * uv[0] + tm[1] * uv[1] + tm[3], tm[4] * uv[0] + tm[5] * uv[1] + tm[7]];
+    let texel = |t: [f32; 2]| -> [u8; 4] {
+        let x = ((t[0] * iw as f32).floor() as isize).clamp(0, iw as isize - 1) as usize;
+        let y = ((t[1] * ih as f32).floor() as isize).clamp(0, ih as isize - 1) as usize;
+        let o = (y * iw + x) * 4;
+        [img.rgba[o], img.rgba[o + 1], img.rgba[o + 2], img.rgba[o + 3]]
+    };
+    let lerp2 = |a: [f32; 2], b: [f32; 2], t: f32| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+    let texels = |a: [f32; 2], b: [f32; 2]| (((b[0] - a[0]) * gw).powi(2) + ((b[1] - a[1]) * gh).powi(2)).sqrt();
+    let (e0, e1, f0, f1) = (tc(q[at_end[0]].uv), tc(q[at_end[1]].uv), tc(q[far[0]].uv), tc(q[far[1]].uv));
+    let mid_end = lerp2(e0, e1, 0.5);
+    let mid_col = lerp2(mid_end, lerp2(f0, f1, 0.5), s_col);
+    let along = (texels(mid_end, mid_col).ceil() as usize).clamp(2, 256);
+    let rows = (texels(e0, e1).round() as usize).clamp(3, 64);
+    let (mut other, mut total, mut sharp, mut counted) = (0usize, 0usize, 0usize, 0usize);
+    for r in 0..rows {
+        let t = (r as f32 + 0.5) / rows as f32;
+        let (a, b) = (lerp2(e0, e1, t), lerp2(f0, f1, t));
+        let column = texel(lerp2(a, b, s_col));
+        let mut last = column[3];
+        let mut row_sharp = false;
+        // from the column out to the end
+        for i in (0..along).rev() {
+            let p = texel(lerp2(a, b, s_col * (i as f32 + 0.5) / along as f32));
+            total += 1;
+            if column[3] >= ART_OPAQUE && p[3] >= ART_OPAQUE {
+                if (0..3).any(|c| (p[c] as i32 - column[c] as i32).abs() > ART_COLOUR) {
+                    other += 1;
+                }
+            } else if column[3] < ART_OPAQUE / 2 && p[3] >= 192 {
+                // something opaque where the band's column is clear
+                other += 1;
+            }
+            if last >= 192 && p[3] < 64 {
+                row_sharp = true;
+            }
+            last = p[3];
+        }
+        if column[3] >= ART_OPAQUE {
+            counted += 1;
+            sharp += row_sharp as usize;
+        }
+    }
+    let share = other as f32 / total.max(1) as f32;
+    let sharp_rows = sharp as f32 / counted.max(1) as f32;
+    let art = share > ART_SHARE || sharp_rows > ART_SHARP_ROWS;
+    if log_on() {
+        eprintln!(
+            "stretchui band end frame {} tex {:08X} {}x{} f{} rows {rows} along {along} other {share:.3} sharp {sharp_rows:.2} art {art}",
+            zakuro_core::native_gfx::HEADLESS_FRAME.load(std::sync::atomic::Ordering::Relaxed),
+            tex.addr,
+            tex.width,
+            tex.height,
+            tex.format,
+        );
+    }
+    let mut seen = SEEN.lock().unwrap();
+    let seen = seen.get_or_insert_with(Default::default);
+    if seen.len() > 4096 {
+        seen.clear();
+    }
+    seen.insert((key, place), art);
+    art
+}
 
 /// the format bits marking a texture's softened copy (`soft_ref`): down
 /// the screen (t), or across it (s).

@@ -102,6 +102,9 @@ pub fn load(path: impl AsRef<std::path::Path>, mut config: Config) -> Result<Sys
     crate::mods::lay_all(&mut title, config.data_dir.as_deref(), &config.mods);
     let mut dlc = load_dlc(&title, &config.dlc);
     crate::mods::lay_dlc(&mut dlc, &config.dlc, &config.mods);
+    // rev7: the Japanese Special Edition's Revelation from content 0003
+    // when its DLC has no 0004 (routes.rs)
+    crate::routes::fill_in(title.program_id(), &mut dlc);
 
     let exheader = &title.exheader;
     let app_bytes = exheader.system_mode.application_memory();

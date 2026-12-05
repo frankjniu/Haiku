@@ -55,6 +55,11 @@ pub enum Answer {
     SystemErrorDisplay = 0,
     /// the game's message window: online features aren't available.
     NotAvailable = 1,
+    /// rev7 (GitHub #30): the game's message window, for the route
+    /// purchase (link::ec::pcsroute) the game asks for when a route's DLC
+    /// content isn't there: the route isn't installed, add the DLC that
+    /// has it in Haiku Setup (routes.rs).
+    RouteMissing = 2,
 }
 
 /// whether a network backend is connected that can reach a server for the
@@ -96,8 +101,17 @@ pub fn call(system: &mut System, call: &mut Call, number: u32) -> bool {
     match number {
         op::ERROR_DISPLAY => {
             let code = call.arg(system, 1);
-            let answer = answer_for(code);
+            let mut answer = answer_for(code);
+            // rev7: the route purchase says what is really missing
+            let parent = call.arg(system, 0);
+            if answer == Answer::NotAvailable && crate::routes::in_route_purchase(system, parent) {
+                answer = Answer::RouteMissing;
+            }
             match answer {
+                Answer::RouteMissing => {
+                    SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    log::info!("online: the game asked to buy a route it can't find (error code {code} / 0x{code:08X}); the game's message window says the route isn't installed");
+                }
                 Answer::NotAvailable => {
                     SHOWN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     log::info!("online: an online feature failed (error code {code} / 0x{code:08X}); the game's message window says online features aren't available");

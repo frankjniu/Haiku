@@ -55,8 +55,16 @@ impl Dlc {
             Kind::Installed { .. } => "an emulator's installed DLC",
             Kind::Haiku => "an earlier Haiku install",
         };
+        // rev7 (GitHub #30): the Japanese Special Edition's third route is
+        // this DLC's content 0004 (or 0003, the same route as the
+        // single-route cartridges buy it); without either it can't be chosen
+        let revelation = if self.title_id == crate::jpn::DLC_TITLE && !self.contents.iter().any(|c| c.0 == 3 || c.0 == 4) {
+            " It doesn't hold Revelation (contents 0003 and 0004), so the Special Edition offers two routes at Chapter 6."
+        } else {
+            ""
+        };
         format!(
-            "Fire Emblem Fates DLC ({}), title {:016X} v{}: {} of its {} contents, {} MB, from {source}.",
+            "Fire Emblem Fates DLC ({}), title {:016X} v{}: {} of its {} contents, {} MB, from {source}.{revelation}",
             if self.title_id == crate::eur::DLC_TITLE { "EUR" } else if self.title_id == crate::jpn::DLC_TITLE { "Japan, Fire Emblem if" } else { "USA" }, // eur, jpprep
             self.title_id,
             self.version,

@@ -258,7 +258,8 @@ const SAMPLER_BINDING: u32 = 16;
 /// `precise` (a cube draw is a sky; the combiners' last bit there is not
 /// worth a compiler). `depth`: the WRITES_DEPTH build.
 pub fn cube_frag(depth: bool) -> Result<Vec<u32>, String> {
-    let mut s = zakuro_gpu::native3d::RASTER_FRAG_SOURCE.replace('\r', "").replace("precise ", "");
+    // camfog: the free view's fog depth switch, as the prebuilt build has it
+    let mut s = crate::camfog::cube_source(&zakuro_gpu::native3d::RASTER_FRAG_SOURCE.replace('\r', "").replace("precise ", ""));
     for i in 0..3 {
         let (old, new) = (
             format!("layout(set = 0, binding = {i}) uniform sampler2D texture{i};"),

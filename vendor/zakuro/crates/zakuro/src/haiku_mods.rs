@@ -748,6 +748,7 @@ impl ModList {
                 note.extend(code_notes.iter().cloned());
             }
             note.extend(crate::haiku_fanpatch::notes(info, &self.options_of(index))); // fanpatch
+            note.extend(crate::haiku_modvoices::notes(info, &self.options_of(index))); // refatesvoice
             // modlayout: romfs folders a little down, none of them used
             if !info.left_romfs.is_empty() {
                 let list = info.left_romfs.join(", ");

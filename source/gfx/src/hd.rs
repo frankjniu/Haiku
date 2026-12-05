@@ -44,8 +44,10 @@ pub enum Got {
     None,
     /// the pack has one, still being read: drawn as it is for now.
     Pending,
-    /// the picture, ready to draw.
-    Ready(Arc<Decoded>),
+    /// the picture, ready to draw, and which picture it is (xboxglyphs:
+    /// `Material::id`, so that the renderer keeps it apart from another
+    /// picture for the same texture, the glyphs drawn for another layout)
+    Ready(Arc<Decoded>, u64),
 }
 
 enum Slot {
@@ -71,7 +73,7 @@ pub struct Hd {
     pack: Option<Arc<Pack>>,
     /// by a texture's content hash, format and size: its picture, if any
     found: HashMap<(u64, u32, u32, u32), Option<Arc<Material>>>,
-    /// pictures by their hash and orientation
+    /// pictures by their id (xboxglyphs: was their hash) and orientation
     slots: HashMap<(u64, bool), Slot>,
     jobs: Option<mpsc::Sender<Job>>,
     done: Option<mpsc::Receiver<Done>>,
@@ -140,7 +142,10 @@ impl Default for Hd {
 impl Hd {
     /// a new gfx frame: what the workers finished comes in, the frame's
     /// budget starts again, and pictures past the memory budget go.
-    pub fn frame(&mut self, frame: u64) {
+    /// xboxglyphs: true when the pack changed, so the renderer reads its
+    /// textures again (those it keeps by their bytes would keep the old
+    /// pack's pictures, or none, for good).
+    pub fn frame(&mut self, frame: u64) -> bool {
         self.frame = frame;
         self.frame_bytes = 0;
         // the pack changed (mods, or the glyph set merged over them)
@@ -153,7 +158,9 @@ impl Hd {
         if !same {
             self.found.clear();
             self.pack = current;
-            // pictures already read stay: they are the same files by hash
+            // pictures already read stay: they are the same pictures by
+            // id (xboxglyphs: a new picture for a texture, such as the
+            // controller glyphs of another layout, has an id of its own)
         }
         if let Some(done) = &self.done {
             while let Ok(done) = done.try_recv() {
@@ -185,6 +192,7 @@ impl Hd {
                 s.looked, s.found, s.read, s.read_ms, s.broken, s.deferred, self.kept_bytes >> 20
             );
         }
+        !same
     }
 
     /// the least recently drawn pictures go while more than the budget is
@@ -251,7 +259,7 @@ impl Hd {
             self.found.clear();
         }
         let Some(material) = material else { return Got::None };
-        let key = (material.hash(), flip);
+        let key = (material.id(), flip); // xboxglyphs: was the texture's hash, which kept the first picture for good
         match self.slots.get_mut(&key) {
             None => {
                 self.slots.insert(key, Slot::Loading);
@@ -275,7 +283,7 @@ impl Hd {
                     self.frame_bytes += *bytes;
                     *handed = true;
                 }
-                Got::Ready(decoded.clone())
+                Got::Ready(decoded.clone(), key.0)
             }
         }
     }

@@ -268,6 +268,29 @@ static struct {
 /* the saved fields of the camera while its Update runs */
 static struct { uint32_t cam, base; uint32_t words[9]; uint8_t mode; int bind; uint32_t far_at, far; } fc_saved;
 
+/* camfog: what the renderer needs to fog a free view as the game's own
+ * camera fogs it (source/gfx/src/camfog.rs, the program registers it,
+ * main.rs). The PICA fogs by the fragment's depth through a table the game
+ * makes from its camera's projection (SceneSystem::Render ->
+ * FogContent::CreateZBufLutAndApplyTo, from the inverse projection at
+ * camera +0x2D8). From a free view that depth is the free camera's: backing
+ * the camera out pushed everything deeper into the fog, and where the far
+ * plane moved back with it (2 start distances out) the table itself
+ * changed, a jump: the sky and the field washed into the fog's colour.
+ * Now, while a free view is drawn, the game's view axis, eye and near/far
+ * are here, and the renderer gives each fragment the depth the game's own
+ * camera would give that point (its table being the game's, below), so the
+ * fog stays on the world as the game shows it. `active` is cleared at every
+ * field camera Update and set by apply_view. */
+typedef struct {
+    uint32_t active;   /* 1: a free view is drawn this frame */
+    uint32_t camera;   /* the field camera */
+    float axis[3];     /* the game's view direction (unit, eye to target) */
+    float eye[3];      /* the game's eye */
+    float near_, far_; /* the game's near and far planes */
+} CamFogView;
+CamFogView cameras_fog_view;
+
 /* cameras3: the battle's way back to the map. BattleSeq::PlayComebackCamera
  * makes a SilentComebackCamera (a ComebackCamera, a TransitionCamera) the
  * battle camera's state: from the field camera's CameraParam as it is (+4,
@@ -313,7 +336,16 @@ static void fc_restore(Context *ctx, const uint32_t *words) {
     if (cam != fc_saved.cam) return;
     for (int i = 0; i < 9; i++) mem_write32(ctx, fc_saved.base + 4 * i, fc_saved.words[i]);
     if (!fc_saved.bind) mem_write8(ctx, cam + 0x40, fc_saved.mode);
-    if (fc_saved.far_at) mem_write32(ctx, fc_saved.far_at, fc_saved.far);
+    if (fc_saved.far_at) {
+        mem_write32(ctx, fc_saved.far_at, fc_saved.far);
+        /* camfog: the fog table is made from the inverse projection at
+         * +0x2D8 (its [3][2], (f - n) / (n f): the only element the far
+         * plane changes); the game's own far there, so the table is the one
+         * the game's camera has (the renderer looks it up with the game's
+         * depth, camfog.rs) */
+        float n = rf(ctx, fc_saved.far_at - 4), f = rf(ctx, fc_saved.far_at);
+        if (n > 0.0f && f > n) wf(ctx, cam + 0x2D8 + 0x38, (f - n) / (n * f));
+    }
     fc_saved.cam = 0;
 }
 
@@ -331,6 +363,21 @@ static void apply_view(Context *ctx, uint32_t cam, int bind, uint32_t base, V3 e
         fc_saved.far_at = cam + (bind ? 0x648 : 0x34);
         fc_saved.far = mem_read32(ctx, fc_saved.far_at);
         wf(ctx, fc_saved.far_at, rf(ctx, fc_saved.far_at) * far_scale);
+    }
+    /* camfog: the game's view for the renderer's fog (a look at the target:
+     * the castle's and the battle's; a camera turned by angles has none) */
+    {
+        V3 game_eye = rv(ctx, base), game_target = rv(ctx, base + 12);
+        V3 axis = norm(sub(game_target, game_eye));
+        float n = rf(ctx, cam + (bind ? 0x644 : 0x30)), f = rf(ctx, cam + (bind ? 0x648 : 0x34));
+        int look_at = bind || fc_saved.mode == 0;
+        int same = far_scale <= 1.0f && len(sub(eye, game_eye)) == 0.0f && len(sub(target, game_target)) == 0.0f;
+        cameras_fog_view.active = look_at && !same && len(axis) > 0.5f && n > 0.0f && f > n;
+        cameras_fog_view.camera = cam;
+        cameras_fog_view.axis[0] = axis.x, cameras_fog_view.axis[1] = axis.y, cameras_fog_view.axis[2] = axis.z;
+        cameras_fog_view.eye[0] = game_eye.x, cameras_fog_view.eye[1] = game_eye.y, cameras_fog_view.eye[2] = game_eye.z;
+        cameras_fog_view.near_ = n;
+        cameras_fog_view.far_ = f;
     }
     wv(ctx, base, eye);
     wv(ctx, base + 12, target);
@@ -408,7 +455,9 @@ static void fly(Context *ctx, uint32_t cam, int bind, uint32_t base, V3 eye, V3 
     if (len(off) > 60.0f * fc.dist0) fc.pos = add(middle, mul(norm(off), 60.0f * fc.dist0));
     away = len(sub(fc.pos, middle));
     float look = fmaxf(away, fc.dist0);
-    float far_scale = away > 2.0f * fc.dist0 ? (away + 4.0f * fc.dist0) / (3.0f * fc.dist0) : 1.0f;
+    /* camfog: continuous at 2 start distances (it jumped from 1 to 2 there):
+     * 1 there, then growing as before, (away + start) / (3 start) */
+    float far_scale = away > 2.0f * fc.dist0 ? (away + fc.dist0) / (3.0f * fc.dist0) : 1.0f;
     apply_view(ctx, cam, bind, base, fc.pos, add(fc.pos, mul(dir, look)), far_scale);
 }
 
@@ -690,6 +739,8 @@ RECOMP_OVERRIDE(0x00498A78) {
 /* ICamera::Update(void) */
 RECOMP_OVERRIDE(0x004DBB50) {
     uint32_t cam = ctx->r[0];
+    /* camfog: the game's own view unless apply_view says otherwise */
+    if (cam == cameras_fog_view.camera) cameras_fog_view.active = 0;
     if (!fates_cameras_hook || cam != field_camera(ctx) || fc.bypass) {
         CALL(RECOMP_ORIGINAL(0x004DBB50));
         return;

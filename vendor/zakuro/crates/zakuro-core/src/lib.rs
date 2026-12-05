@@ -30,6 +30,7 @@ pub mod msgtrace; // fanpatch: HAIKU_MSG_TRACE, the messages looked up in vain
 pub mod tones; // tones: Corrin's speaking style (the Japanese game's talk tones) with a translation
 pub mod replay;
 pub mod room;
+pub mod routes; // rev7: the routes sold as DLC content (the Japanese Special Edition's Revelation)
 pub mod netplay; // online: online battles between two Haiku
 pub mod recompiled;
 pub mod region; // eur: USA or EUR code, and the USA -> EUR address map
